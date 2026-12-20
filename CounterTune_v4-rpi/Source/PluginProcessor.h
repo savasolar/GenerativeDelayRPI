@@ -192,6 +192,7 @@ private:
 
     int testN = 0;
     double msElapsed = 0.0;
+    double rmeScale = 1.0;
 
 
     // PLAYBACK VARS
