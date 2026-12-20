@@ -366,6 +366,7 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     dryWetMixer.setMixingRule(juce::dsp::DryWetMixingRule::balanced);
 
     msElapsed = 0.0;
+	rmeScale = 1.0;
 
 #ifdef DEMO_BUILD
 //    demoSeconds = 0.0;
@@ -618,6 +619,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             soundingNotes.clear();
         }
         msElapsed = 0.0;
+		rmeScale = 1.0;
         velSumSq = 0.0;
         velSamples = 0;
         stereoLeftNext = true;
@@ -692,7 +694,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     {
         msElapsed += blockMs;
 
-        while (msInterval > 0.0 && msElapsed >= msInterval)
+        while (msInterval > 0.0 && msElapsed >= msInterval * rmeScale)
         {
             const double rms = (velSamples > 0) ? std::sqrt(velSumSq / (double)velSamples) : 0.0;
             const double rmsDb = juce::Decibels::gainToDecibels(rms, -60.0);
@@ -797,11 +799,18 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             velSamples = 0;
 
             msElapsed -= msInterval;
+
+			const float rmeChance = chaosAtomic.load(std::memory_order_relaxed) * (2.0f / 3.0f);
+            if (noteRandom.nextFloat() < rmeChance)
+                rmeScale = noteRandom.nextBool() ? 2.0 : 0.5;
+            else
+                rmeScale = 1.0;
         }
     }
     else
     {
         msElapsed = 0.0;
+		rmeScale = 1.0;
         velSumSq = 0.0;
         velSamples = 0;
 	stereoLeftNext = true;
