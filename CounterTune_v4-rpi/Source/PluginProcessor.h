@@ -46,7 +46,7 @@ public:
 
 
     // Pot-driven params (atomics). Same names processBlock / syncPpd already call.
-    float getChaosFloat() const { return chaosAtomic.load(std::memory_order_relaxed); }
+    float getChaosFloat() const { return chaosAtomic.load(std::memory_order_relaxed) * 0.25f; }
     void setChaosFloat(float v) { chaosAtomic.store(juce::jlimit(0.0f, 1.0f, v), std::memory_order_relaxed); }
 
     float getBloomFloat() const { return bloomAtomic.load(std::memory_order_relaxed); }
