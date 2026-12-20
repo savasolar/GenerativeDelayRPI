@@ -798,7 +798,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             velSumSq = 0.0;
             velSamples = 0;
 
-            msElapsed -= msInterval;
+            msElapsed -= msInterval * rmeScale;
 
 			const float rmeChance = chaosAtomic.load(std::memory_order_relaxed) * (2.0f / 3.0f);
             if (noteRandom.nextFloat() < rmeChance)
