@@ -10,6 +10,8 @@
 #include <map>
 #include <atomic>
 #include "PedalboardControls.h"
+#include "MlPitchClient.h"
+#include <array>
 
 class PPDAudioProcessor  : public juce::AudioProcessor
 {
@@ -146,6 +148,22 @@ private:
     std::set<int> activeNotes;
     std::map<int, double> pendingOnsets;
     std::map<int, double> lingeringNotes;
+	
+	
+    // GUITAR-ML (third layer; the service is in ml_service/). Used on the audio
+    // thread only, under detectedNotesLock. The background thread never touches these.
+    MlPitchClient mlClient;
+    MlPitchClient::Result mlResult;           // newest guitar-ml result in use
+    MlPitchClient::Result mlIncoming;         // scratch copy; only used if it is complete
+    bool mlHasResult = false;
+    double mlResultAt = 0.0;                  // cPdct clock (s) when that result arrived
+    static constexpr double kMlStaleSeconds = 6.0; // no new result for this long = guitar-ml offline
+    std::array<double, 128> mlReportedAt{};   // cPdct clock (s) of the last guitar-ml update that reported each note, or -1
+    // Where each pool note came from: 0 = not in the pool, 1 = guitar-ml,
+    // 2 = cPdct while guitar-ml has no notes, 3 = cPdct while guitar-ml is offline (exactly the old behaviour).
+    std::array<uint8_t, 128> poolSource{};
+    std::array<uint8_t, 128> computePoolSources(double now) const;
+	
     std::vector<int> detectedNotes;
     std::vector<int> availableNotes;
     std::vector<std::pair<juce::String, double>> estimatedKeys;

@@ -1,0 +1,17 @@
+[Unit]
+Description=CounterTune guitar-ml note service
+# CounterTune works without this service and reconnects to it every second,
+# so the start order does not matter.
+
+[Service]
+User=admin
+WorkingDirectory=/home/admin/countertune_ml
+ExecStart=/home/admin/countertune_ml/.venv/bin/python -u /home/admin/countertune_ml/countertune_ml_service.py --model-dir /home/admin/countertune_ml --threads 3
+RuntimeDirectory=countertune-ml
+# Lower priority than CounterTune, so the audio always comes first.
+Nice=10
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

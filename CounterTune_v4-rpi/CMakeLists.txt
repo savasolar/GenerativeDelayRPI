@@ -56,6 +56,8 @@ target_sources(CounterTune_v4 PRIVATE
     Source/PluginProcessor.h
     Source/PedalboardControls.cpp
     Source/PedalboardControls.h
+	Source/MlPitchClient.cpp
+    Source/MlPitchClient.h
     Source/CtLog.h
     Source/dywapitchtrack.h
     Source/dywapitchtrack.c

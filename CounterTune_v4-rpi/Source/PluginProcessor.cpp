@@ -210,6 +210,9 @@ PPDAudioProcessor::PPDAudioProcessor()
     cb.setEffectEnabled = [](void* u, bool on) { static_cast<PPDAudioProcessor*>(u)->setEffectEnabled(on); };
     cb.isEffectEnabled = [](void* u) { return static_cast<PPDAudioProcessor*>(u)->isEffectEnabled(); };
     pedalboardControls.start(cb);
+	
+    // guitar-ml link: background thread, retries every second until the service is up.
+    mlClient.start();
 
    #if JucePlugin_Build_Standalone
     // LATENCY: JUCE opens ALSA with 512-sample blocks unless told otherwise.
@@ -251,6 +254,7 @@ PPDAudioProcessor::PPDAudioProcessor()
 
 PPDAudioProcessor::~PPDAudioProcessor()
 {
+    mlClient.stop();
     pedalboardControls.stop();
 }
 
@@ -347,6 +351,9 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     // clear all filter/energy state.
     pdct.init(sampleRate);
     pdct.reset();
+	
+    // guitar-ml: restart its clock with cPdct's (both count samples from here).
+    mlClient.reset(sampleRate);
 
     const juce::ScopedLock sl(detectedNotesLock);
 
@@ -355,6 +362,13 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     lingeringNotes.clear();
     availableNotes.clear();
     soundingNotes.clear();
+	
+	mlHasResult = false;
+    mlResultAt = 0.0;
+    mlReportedAt.fill(-1.0);
+    poolSource.fill(0);
+    detectedNotes.reserve(128);
+	
     velSumSq = 0.0;
     velSamples = 0;
     syncPpd();
@@ -587,6 +601,11 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             pdctScratch[(size_t)i * (size_t)numCh + (size_t)ch] = (src != nullptr) ? (double)src[i] * detectorGain : 0.0;
     }
 
+	// guitar-ml hears the same dry input as cPdct, before any processing (and
+    // also while bypassed). Lock-free copy into a ring buffer; nothing waits.
+    if (buffer.getNumChannels() > 0)
+        mlClient.pushInput(buffer.getReadPointer(0), numSamples);
+
     pdct.process(pdctScratch.data(), numSamples, numCh);
 
     // Promote any pending notes that have now been continuously present
@@ -712,27 +731,42 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 	
 
 	
-			int chosenNote = -1;
-			{
-				const juce::ScopedLock sl(detectedNotesLock);
-				const bool forceZeroChaos = noteRandom.nextFloat() < 0.4f;  // 40% chance of zero chaos
-				if (forceZeroChaos && !detectedNotes.empty())
-					chosenNote = detectedNotes[(size_t)noteRandom.nextInt((int)detectedNotes.size())];
-				else if (!availableNotes.empty())
-					chosenNote = availableNotes[(size_t)noteRandom.nextInt((int)availableNotes.size())];
-			}
-	
-	
-			
+            int chosenNote = -1;
+            const char* chosenFrom = "";
+            {
+                const juce::ScopedLock sl(detectedNotesLock);
+                const bool forceZeroChaos = noteRandom.nextFloat() < 0.4f;  // 40% chance of zero chaos
+                if (forceZeroChaos && !detectedNotes.empty())
+                    chosenNote = detectedNotes[(size_t)noteRandom.nextInt((int)detectedNotes.size())];
+                else if (!availableNotes.empty())
+                    chosenNote = availableNotes[(size_t)noteRandom.nextInt((int)availableNotes.size())];
+                if (chosenNote >= 0 && chosenNote <= 127)
+                {
+                    const uint8_t src = poolSource[(size_t)chosenNote];
+                    chosenFrom = src == 1 ? "guitar-ml"
+                               : src == 2 ? "cPdct (guitar-ml has no notes yet)"
+                               : src == 3 ? "cPdct (guitar-ml offline)"
+                               : "key/scale (Chaos)";
+                }
+            }
 
             if (chosenNote < 0 || chosenNote > 127)
+            {
                 chosenNote = frequencyToMidiNote((float)mpPitch);
+                chosenFrom = "dywapitch";
+            }
 
             if (chosenNote < 0 || chosenNote > 127)
+            {
                 chosenNote = frequencyToMidiNote((float)lastValidPitch);
+                chosenFrom = "dywapitch (last pitch)";
+            }
 
             if (chosenNote < 0 || chosenNote > 127)
+            {
                 chosenNote = lastChosenNote;
+                chosenFrom = "repeat";
+            }
 
             if (chosenNote < 0 || chosenNote > 127)
                 chosenNote = 0;
@@ -781,7 +815,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
 
             // DBG: NOTE ON: chosenNote   | VELOCITY: velocity
-	        CT_LOG ("NOTE ON: " << chosenNote << "   | VELOCITY: " << (int) (juce::uint8) velocity);
+	        CT_LOG ("NOTE ON: " << chosenNote << "   | VELOCITY: " << (int) (juce::uint8) velocity << "   | FROM: " << chosenFrom);
 
             notesStartedThisBlock.insert(chosenNote);
             {
@@ -955,12 +989,14 @@ void PPDAudioProcessor::noteOff(int note)
 
 void PPDAudioProcessor::syncPpd()
 {
+    // Which notes are in the pool, and from which layer (see computePoolSources).
+    // With guitar-ml offline this is exactly the old list: activeNotes + lingeringNotes.
+    poolSource = computePoolSources(pdct.getCurrentTime());
     detectedNotes.clear();
-    detectedNotes.reserve(activeNotes.size() + lingeringNotes.size());
-    detectedNotes.assign(activeNotes.begin(), activeNotes.end());
-
-    for (const auto& kv : lingeringNotes) detectedNotes.push_back(kv.first);
-    std::sort(detectedNotes.begin(), detectedNotes.end());
+    for (int n = 0; n < 128; ++n)
+        if (poolSource[(size_t)n] != 0)
+            detectedNotes.push_back(n);
+    mlClient.publishPool(poolSource); // for the debug log (lock-free)
 
     /*
     juce::String notesStr;
@@ -1076,8 +1112,61 @@ void PPDAudioProcessor::tickPpd()
         }
     }
 
+    // GUITAR-ML: take its newest result if one arrived. Lock-free and never waits;
+    // if a result is being written right now, the next 512-sample block gets it.
+    if (mlClient.readResult(mlResult.seq, mlIncoming))
+    {
+        mlResult = mlIncoming;
+        mlHasResult = true;
+        mlResultAt = now;
+        for (size_t n = 0; n < 128; ++n)
+            if (mlResult.lastHeard[n] >= 0)
+                mlReportedAt[n] = now;
+        dirty = true;
+    }
+
+    // guitar-ml notes expiring, or guitar-ml going offline.
+    if (!dirty && computePoolSources(now) != poolSource)
+        dirty = true;
+
     if (dirty)
         syncPpd();
+}
+
+// The 3-layer rule.
+//  - guitar-ml has notes: the pool is guitar-ml's notes only (source of truth).
+//  - guitar-ml has no notes (just started playing, or offline): the pool is cPdct's
+//    notes, exactly as before (confirmed notes + those released less than 3 s ago).
+//  - dywapitch is untouched: processGrid falls back to it when the pool is empty.
+// A guitar-ml note stays while the latest update says it is still sounding, and
+// for kContextHoldSeconds (3 s) after the last update that reported it.
+std::array<uint8_t, 128> PPDAudioProcessor::computePoolSources(double now) const
+{
+    std::array<uint8_t, 128> src{};
+
+    const bool mlOnline = mlHasResult && mlClient.isOnline() && (now - mlResultAt) < kMlStaleSeconds;
+    if (mlOnline)
+    {
+        bool any = false;
+        for (size_t n = 0; n < 128; ++n)
+        {
+            if (mlResult.sounding[n] != 0 || (mlReportedAt[n] >= 0.0 && now - mlReportedAt[n] < kContextHoldSeconds))
+            {
+                src[n] = 1;
+                any = true;
+            }
+        }
+        if (any)
+            return src;
+    }
+
+    // cPdct, as before.
+    const uint8_t tag = mlOnline ? 2 : 3;
+    for (int n : activeNotes)
+        if (n >= 0 && n <= 127) src[(size_t)n] = tag;
+    for (const auto& kv : lingeringNotes)
+        if (kv.first >= 0 && kv.first <= 127) src[(size_t)kv.first] = tag;
+    return src;
 }
 
 std::vector<int> PPDAudioProcessor::getDetectedNotes() const
