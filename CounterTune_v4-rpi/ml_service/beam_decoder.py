@@ -1,9 +1,12 @@
 """Stateful Beam Fretboard Tracker, high-certainty display stabilizer, and 21-template chord namer.
 
 Exact 1-to-1 Python port of beam_decoder.js (https://blog.mgechev.com/assets/guitar-ml/beam_decoder.js).
+The beam search runs each frame's hypotheses x voicings together with numpy (same arithmetic, same output).
 """
 
 import math
+
+import numpy as np
 
 OPEN_MIDI = [40, 45, 50, 55, 59, 64]  # E2 A2 D3 G3 B3 E4
 GUITAR_MIN_MIDI = 40
@@ -109,54 +112,92 @@ def _log_softmax21_into(src, src_off, dst, dst_off):
         dst[dst_off + i] = src[src_off + i] - log_z
 
 
+def _softmax21_rows(logits, num_rows):
+    """_softmax21 for num_rows consecutive rows of 21 at once.
+
+    Same arithmetic as _softmax21: differences in the input's own float type, math.exp on each,
+    a strictly left-to-right sum (np.add.accumulate), then multiply by 1 / (sum + 1e-12).
+    Returns a list of rows, each a list of 21 Python floats.
+    """
+    x = np.asarray(logits)[:num_rows * 21].reshape(num_rows, 21)
+    d = x - x.max(axis=1)[:, None]
+    e = np.array(list(map(math.exp, d.ravel().tolist())), dtype=np.float64).reshape(num_rows, 21)
+    s = np.add.accumulate(e, axis=1)[:, -1]
+    inv = 1 / (s + 1e-12)
+    return (e * inv[:, None]).tolist()
+
+
 def _prepare_beam_scores(frame_logits, onset_logits, offset_logits, pitch_logits, num_frames):
-    """Combine fret logits, onset-guarded offset suppression, and soft pitch log-odds."""
-    scores = [0.0] * (num_frames * NUM_STRINGS * 21)
-    onset_probs = [0.0] * (num_frames * NUM_STRINGS)
-    tmp = [0.0] * 21
+    """Combine fret logits, onset-guarded offset suppression, and soft pitch log-odds.
 
-    for t in range(num_frames):
-        p_off = t * NUM_PITCHES
-        for s in range(NUM_STRINGS):
-            f_off = (t * NUM_STRINGS + s) * 21
-            on_p = _sigmoid(onset_logits[t * NUM_STRINGS + s])
-            onset_probs[t * NUM_STRINGS + s] = on_p
-            off_p = _sigmoid(offset_logits[t * NUM_STRINGS + s]) if offset_logits is not None else 0
-            release_pen = (BEAM_CFG['offsetPenalty'] * off_p
-                           if off_p >= BEAM_CFG['offsetThreshold'] and on_p < BEAM_CFG['onsetGuardThreshold']
-                           else 0)
+    Same arithmetic as the original per-element loops, done for all rows at once with numpy in the
+    input's own float type (float32 from onnx_engine), so every value comes out bit-identical.
+    Returns scores as an array of shape [num_frames * 6, 21] and onset_probs as a list.
+    """
+    n = num_frames * NUM_STRINGS
+    fl = np.asarray(frame_logits)[:n * 21].reshape(n, 21)
+    dt = fl.dtype
+    onset_probs = [_sigmoid(x) for x in np.asarray(onset_logits)[:n].tolist()]
+    if offset_logits is not None:
+        off_probs = [_sigmoid(x) for x in np.asarray(offset_logits)[:n].tolist()]
+    else:
+        off_probs = [0] * n
+    release_pen = [(BEAM_CFG['offsetPenalty'] * off_p
+                    if off_p >= BEAM_CFG['offsetThreshold'] and on_p < BEAM_CFG['onsetGuardThreshold']
+                    else 0)
+                   for on_p, off_p in zip(onset_probs, off_probs)]
 
-            base_pitch = OPEN_MIDI[s] - GUITAR_MIN_MIDI
-            for f in range(SILENT):
-                v = frame_logits[f_off + f] - release_pen
-                if pitch_logits is not None:
-                    p_idx = min(NUM_PITCHES - 1, base_pitch + f)
-                    v += BEAM_CFG['pitchLogitWeight'] * pitch_logits[p_off + p_idx]
-                tmp[f] = v
-            tmp[SILENT] = frame_logits[f_off + SILENT] + BEAM_CFG['silentLogitBias']
-            _log_softmax21_into(tmp, 0, scores, f_off)
+    tmp = np.empty((n, 21), dtype=dt)
+    tmp[:, :SILENT] = fl[:, :SILENT] - np.array(release_pen, dtype=np.float64).astype(dt)[:, None]
+    if pitch_logits is not None:
+        pl = np.asarray(pitch_logits)[:num_frames * NUM_PITCHES].reshape(num_frames, NUM_PITCHES)
+        # Pitch index used by each (string, fret): min(48, open-string offset + fret)
+        p_idx = np.array([[min(NUM_PITCHES - 1, OPEN_MIDI[s] - GUITAR_MIN_MIDI + f) for f in range(SILENT)]
+                          for s in range(NUM_STRINGS)], dtype=np.int64)
+        tmp[:, :SILENT] += (dt.type(BEAM_CFG['pitchLogitWeight']) * pl[:, p_idx]).reshape(n, SILENT)
+    tmp[:, SILENT] = fl[:, SILENT] + dt.type(BEAM_CFG['silentLogitBias'])
+
+    # log-softmax of each row: math.exp of each difference, left-to-right sum, math.log
+    max_v = tmp.max(axis=1)
+    d = tmp - max_v[:, None]
+    e = np.array(list(map(math.exp, d.ravel().tolist())), dtype=np.float64).reshape(n, 21)
+    ssum = np.add.accumulate(e, axis=1)[:, -1]
+    log_term = np.array([math.log(x + 1e-12) for x in ssum.tolist()], dtype=np.float64).astype(dt)
+    scores = tmp - (max_v + log_term)[:, None]
     return scores, onset_probs
 
 
-def _enumerate_frame_voicings(scores, frame_base):
-    """Prune 21^6 voicings per frame down to top-scoring acoustic chord candidates."""
-    beam = [{'sc': 0, 'frets': []}]
-    for s in range(NUM_STRINGS):
-        row_off = frame_base + s * 21
-        # Find top-K fret indices + always include SILENT
-        idx = list(range(21))
-        idx.sort(key=lambda f: -scores[row_off + f])  # stable, like JS Array.sort
-        cands = idx[:BEAM_CFG['topKPerString']]
-        if SILENT not in cands:
-            cands.append(SILENT)
+def _enumerate_all_voicings(scores, num_frames):
+    """Prune 21^6 voicings per frame down to top-scoring acoustic chord candidates, all frames at once.
 
-        nxt = []
-        for item in beam:
-            for fret in cands:
-                nxt.append({'sc': item['sc'] + scores[row_off + fret], 'frets': item['frets'] + [fret]})
-        nxt.sort(key=lambda x: -x['sc'])
-        beam = nxt[:BEAM_CFG['maxCandidates']]
-    return beam
+    Same rules as the original: per string the top-K frets (stable order, like JS Array.sort) plus
+    SILENT, item-major expansion, stable sort by score, keep maxCandidates. A string whose top-K
+    already contains SILENT gets a 4th placeholder scored -inf, which always sorts last and is gone
+    by the third string (at least 27 real candidates), so it never changes the result.
+    Returns (sc [T, V], frets [T, V, 6]), best first.
+    """
+    dt = scores.dtype
+    k = BEAM_CFG['topKPerString']
+    T = num_frames
+    rows = scores.reshape(T, NUM_STRINGS, 21)
+    top = np.argsort(-rows, axis=2, kind='stable')[:, :, :k]                    # [T, 6, k]
+    has_silent = (top == SILENT).any(axis=2)                                    # [T, 6]
+    cands = np.concatenate([top, np.full((T, NUM_STRINGS, 1), SILENT, dtype=top.dtype)], axis=2)
+    cand_sc = np.take_along_axis(rows, cands, axis=2)                           # [T, 6, k+1]
+    cand_sc[:, :, k] = np.where(has_silent, dt.type(-np.inf), cand_sc[:, :, k])
+
+    sc = np.zeros((T, 1), dtype=dt)
+    frets = np.zeros((T, 1, 0), dtype=np.int64)
+    for s in range(NUM_STRINGS):
+        m = sc.shape[1]
+        c = cands.shape[2]
+        nxt_sc = (sc[:, :, None] + cand_sc[:, s, None, :]).reshape(T, m * c)    # item-major
+        nxt_frets = np.concatenate([np.repeat(frets, c, axis=1),
+                                    np.tile(cands[:, s, :], (1, m))[:, :, None]], axis=2)
+        keep = np.argsort(-nxt_sc, axis=1, kind='stable')[:, :BEAM_CFG['maxCandidates']]
+        sc = np.take_along_axis(nxt_sc, keep, axis=1)
+        frets = np.take_along_axis(nxt_frets, keep[:, :, None], axis=1)
+    return sc, frets
 
 
 def _voicing_ergonomic_cost(frets):
@@ -183,74 +224,106 @@ def _voicing_ergonomic_cost(frets):
     return cost
 
 
-def _transition_score(prev_hyp, frets, onset_probs, t_base):
-    bonus = 0
-    prev_pitches = {}
-    for s in range(NUM_STRINGS):
-        if prev_hyp['frets'][s] != SILENT:
-            prev_pitches[OPEN_MIDI[s] + prev_hyp['frets'][s]] = s
-    fretted_sum, fretted_n = 0, 0
-    for s in range(NUM_STRINGS):
-        f = frets[s]
-        if f == SILENT:
-            continue
-        if 0 < f <= MAX_FRET:
-            fretted_sum += f
-            fretted_n += 1
-        if f == prev_hyp['frets'][s]:
-            bonus += BEAM_CFG['sameFretHoldBonus']
-        else:
-            prev_s = prev_pitches.get(OPEN_MIDI[s] + f)
-            if prev_s is not None and prev_s != s and onset_probs[t_base + s] < BEAM_CFG['onsetGuardThreshold']:
-                bonus -= BEAM_CFG['samePitchSwitchPenalty']
-    new_center = prev_hyp['handCenter']
-    if fretted_n > 0:
-        mean_f = fretted_sum / fretted_n
-        bonus -= BEAM_CFG['handMoveCost'] * abs(mean_f - prev_hyp['handCenter'])
-        new_center = (1 - BEAM_CFG['handEmaAlpha']) * prev_hyp['handCenter'] + BEAM_CFG['handEmaAlpha'] * mean_f
-    return bonus, new_center
-
-
 def decode_beam_sequence(frame_logits, onset_logits, offset_logits, pitch_logits, num_frames, init_state=None):
-    """Decode [T, 6, 21] logits via StatefulBeamFretboardTracker Viterbi beam search."""
+    """Decode [T, 6, 21] logits via StatefulBeamFretboardTracker Viterbi beam search.
+
+    Same algorithm and arithmetic as the original per-hypothesis/per-voicing loops; each frame's
+    (hypothesis x voicing) scores are computed together with numpy. Output is bit-identical.
+    """
     scores, onset_probs = _prepare_beam_scores(frame_logits, onset_logits, offset_logits, pitch_logits, num_frames)
+    dt = scores.dtype
     init_frets = ([SILENT if f < 0 else f for f in init_state['frets']]
                   if init_state is not None and init_state.get('frets') is not None
                   else [SILENT] * 6)
     hc = init_state.get('handCenter') if init_state is not None else None
-    beam = [{'score': 0, 'frets': init_frets, 'handCenter': 3.0 if hc is None else hc}]
-    backpointers = [None] * num_frames
+    if num_frames <= 0:
+        return [], onset_probs, []
 
-    for t in range(num_frames):
-        voicings = _enumerate_frame_voicings(scores, t * NUM_STRINGS * 21)
-        erg_costs = [_voicing_ergonomic_cost(v['frets']) for v in voicings]
-        candidates = {}
+    all_sc, all_frets = _enumerate_all_voicings(scores, num_frames)               # [T, V], [T, V, 6]
+    T, V = all_sc.shape
+    erg_cache = {}
+    erg_list = []
+    for fr in map(tuple, all_frets.reshape(T * V, NUM_STRINGS).tolist()):
+        c = erg_cache.get(fr)
+        if c is None:
+            c = erg_cache[fr] = _voicing_ergonomic_cost(fr)
+        erg_list.append(c)
+    all_erg = np.array(erg_list, dtype=np.float64).astype(dt).reshape(T, V)
 
-        for p in range(len(beam)):
-            hyp = beam[p]
-            for v in range(len(voicings)):
-                sc, frets = voicings[v]['sc'], voicings[v]['frets']
-                bonus, new_center = _transition_score(hyp, frets, onset_probs, t * NUM_STRINGS)
-                tot = hyp['score'] + sc - erg_costs[v] + bonus
-                key = ','.join(str(f) for f in frets)
-                prev = candidates.get(key)
-                if prev is None or tot > prev['tot']:
-                    candidates[key] = {'tot': tot, 'newCenter': new_center, 'prevIdx': p, 'frets': frets}
+    # Per-voicing values that do not depend on the previous hypothesis
+    active_all = all_frets != SILENT                                              # [T, V, 6]
+    open_midi = np.array(OPEN_MIDI, dtype=np.int64)
+    midi_all = np.where(active_all, open_midi + all_frets, 0)
+    fretted_all = (all_frets > 0) & (all_frets <= MAX_FRET)
+    f_n_all = fretted_all.sum(axis=2)
+    f_sum_all = np.where(fretted_all, all_frets, 0).sum(axis=2)
+    has_all = f_n_all > 0
+    mean_all = np.where(has_all, f_sum_all / np.maximum(f_n_all, 1), 0.0)       # [T, V] float64
+    guard_all = (np.asarray(onset_probs, dtype=np.float64).reshape(T, NUM_STRINGS)
+                 < BEAM_CFG['onsetGuardThreshold'])                              # [T, 6]
+    string_idx = np.arange(NUM_STRINGS)
+    hold_b = BEAM_CFG['sameFretHoldBonus']
+    switch_p = -BEAM_CFG['samePitchSwitchPenalty']
+    move_c = BEAM_CFG['handMoveCost']
+    ema_a = BEAM_CFG['handEmaAlpha']
+    beam_w = BEAM_CFG['beamWidth']
+    v_range = np.arange(V)
 
-        ranked = sorted(candidates.values(), key=lambda r: -r['tot'])[:BEAM_CFG['beamWidth']]
-        max_sc = ranked[0]['tot']
-        backpointers[t] = [{'prevIdx': r['prevIdx'], 'frets': r['frets'], 'handCenter': r['newCenter']} for r in ranked]
-        beam = [{'score': r['tot'] - max_sc, 'frets': r['frets'], 'handCenter': r['newCenter']} for r in ranked]
+    beam_frets = np.array([init_frets], dtype=np.int64)          # [P, 6]
+    beam_score = np.zeros(1, dtype=dt)                           # [P]
+    beam_center = np.array([3.0 if hc is None else hc], dtype=np.float64)
+    backpointers = [None] * T
 
-    raw_frets = [None] * num_frames
-    centers = [0.0] * num_frames
+    for t in range(T):
+        v_frets = all_frets[t]
+        active = active_all[t]
+        P = len(beam_score)
+
+        # Previous pitches per hypothesis: pitch -> string (later strings win, like the original dict)
+        prev_string = np.full((P, 128), -1, dtype=np.int64)
+        p_active = beam_frets != SILENT
+        p_midi = open_midi + beam_frets
+        for s in range(NUM_STRINGS):
+            rows = np.nonzero(p_active[:, s])[0]
+            prev_string[rows, p_midi[rows, s]] = s
+
+        # Transition bonus per string, summed left to right over strings (float64, like Python floats)
+        same = (v_frets[None, :, :] == beam_frets[:, None, :]) & active[None, :, :]          # [P, V, 6]
+        prev_s = prev_string[np.arange(P)[:, None, None], midi_all[t][None, :, :]]            # [P, V, 6]
+        switch = (active[None, :, :] & ~same & (prev_s >= 0) & (prev_s != string_idx)
+                  & guard_all[t][None, None, :])
+        terms = np.where(same, hold_b, np.where(switch, switch_p, 0.0))
+        bonus = np.add.accumulate(terms, axis=2)[:, :, -1]                                   # [P, V]
+        has = has_all[t][None, :]
+        mean_f = mean_all[t][None, :]
+        centers = beam_center[:, None]
+        bonus = np.where(has, bonus - move_c * np.abs(mean_f - centers), bonus)
+        new_center = np.where(has, (1 - ema_a) * centers + ema_a * mean_f, centers)
+
+        tot = ((beam_score[:, None] + all_sc[t][None, :]) - all_erg[t][None, :]) + bonus.astype(dt)   # [P, V]
+
+        # Best hypothesis per voicing (first one wins ties), then rank voicings (stable)
+        best_p = np.argmax(tot, axis=0)                          # [V]
+        best_tot = tot[best_p, v_range]
+        ranked = np.argsort(-best_tot, kind='stable')[:beam_w]
+        max_sc = best_tot[ranked[0]]
+        r_prev = best_p[ranked]
+        r_frets = v_frets[ranked]
+        r_center = new_center[r_prev, ranked]
+        backpointers[t] = (r_prev, r_frets, r_center)
+        beam_score = best_tot[ranked] - max_sc
+        beam_frets = r_frets
+        beam_center = r_center
+
+    raw_frets = [None] * T
+    centers_out = [0.0] * T
     cur = 0
-    for t in range(num_frames - 1, -1, -1):
-        bp = backpointers[t][cur]
-        raw_frets[t] = bp['frets']
-        centers[t] = bp['handCenter']
-        cur = bp['prevIdx']
-    return raw_frets, onset_probs, centers
+    for t in range(T - 1, -1, -1):
+        prev_idx, frets_arr, center_arr = backpointers[t]
+        raw_frets[t] = frets_arr[cur].tolist()
+        centers_out[t] = center_arr[cur].item()
+        cur = int(prev_idx[cur])
+    return raw_frets, onset_probs, centers_out
 
 
 def _suppress_short_runs(stable, min_frames):
@@ -284,9 +357,10 @@ def stabilize_for_display(frame_logits, raw_frets, onset_probs, num_frames, opti
 
     all_probs = [None] * num_frames
     stable = [None] * num_frames
+    probs_rows = _softmax21_rows(frame_logits, num_frames * NUM_STRINGS) if num_frames > 0 else []
 
     for t in range(num_frames):
-        frame_probs = [_softmax21(frame_logits, (t * NUM_STRINGS + s) * 21) for s in range(NUM_STRINGS)]
+        frame_probs = probs_rows[t * NUM_STRINGS:(t + 1) * NUM_STRINGS]
         all_probs[t] = frame_probs
 
         nxt = locked[:]
