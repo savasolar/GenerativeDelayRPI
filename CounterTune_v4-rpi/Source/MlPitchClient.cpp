@@ -158,7 +158,7 @@ void MlPitchClient::logPoolIfChanged()
     if (poolSeq_.load(std::memory_order_relaxed) != s1 || now == lastLoggedPool_)
         return;
     lastLoggedPool_ = now;
-    CT_LOG ("ML pool: guitar-ml [" << noteList(now, 1) << "]  cPdct(guitar-ml has no notes) [" << noteList(now, 2)
+    CT_LOG ("ML pool: cPdct(octave from guitar-ml) [" << noteList(now, 1) << "]  cPdct(guitar-ml has no notes) [" << noteList(now, 2)
             << "]  cPdct-only(ML offline) [" << noteList(now, 3) << "]");
 }
 

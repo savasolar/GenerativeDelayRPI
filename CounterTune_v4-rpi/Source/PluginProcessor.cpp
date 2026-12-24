@@ -743,7 +743,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
                 if (chosenNote >= 0 && chosenNote <= 127)
                 {
                     const uint8_t src = poolSource[(size_t)chosenNote];
-                    chosenFrom = src == 1 ? "guitar-ml"
+                    chosenFrom = src == 1 ? "cPdct (octave from guitar-ml)"
                                : src == 2 ? "cPdct (guitar-ml has no notes yet)"
                                : src == 3 ? "cPdct (guitar-ml offline)"
                                : "key/scale (Chaos)";
@@ -1133,39 +1133,81 @@ void PPDAudioProcessor::tickPpd()
         syncPpd();
 }
 
-// The 3-layer rule.
-//  - guitar-ml has notes: the pool is guitar-ml's notes only (source of truth).
-//  - guitar-ml has no notes (just started playing, or offline): the pool is cPdct's
-//    notes, exactly as before (confirmed notes + those released less than 3 s ago).
+// The pool rule.
+//  - The pool is always cPdct's notes: confirmed notes, plus those released less than 3 s ago.
+//  - If guitar-ml has heard notes, each cPdct note is moved to the octave closest to any
+//    note guitar-ml heard. If two octaves are equally close, the one nearer guitar-ml's
+//    average pitch wins. A cPdct note that guitar-ml also heard stays where it is.
+//  - If guitar-ml has heard nothing for 3 s, or is offline, cPdct's notes are used unchanged.
 //  - dywapitch is untouched: processGrid falls back to it when the pool is empty.
-// A guitar-ml note stays while the latest update says it is still sounding, and
-// for kContextHoldSeconds (3 s) after the last update that reported it.
+// Tags: 1 = cPdct with guitar-ml setting the octave, 2 = cPdct while guitar-ml has no notes,
+// 3 = cPdct while guitar-ml is offline.
 std::array<uint8_t, 128> PPDAudioProcessor::computePoolSources(double now) const
 {
     std::array<uint8_t, 128> src{};
 
     const bool mlOnline = mlHasResult && mlClient.isOnline() && (now - mlResultAt) < kMlStaleSeconds;
+
+    // The notes in guitar-ml's newest update that had any notes in it.
+    std::array<int, 128> mlNotes{};
+    int mlCount = 0;
+    float mlAverage = 0.0f;
     if (mlOnline)
     {
-        bool any = false;
-        for (size_t n = 0; n < 128; ++n)
+        const double newest = *std::max_element(mlReportedAt.begin(), mlReportedAt.end());
+        if (newest >= 0.0 && (newest >= mlResultAt || now - newest < kContextHoldSeconds))
         {
-            if (mlResult.sounding[n] != 0 || (mlReportedAt[n] >= 0.0 && now - mlReportedAt[n] < kContextHoldSeconds))
+            for (int n = 0; n < 128; ++n)
             {
-                src[n] = 1;
-                any = true;
+                if (mlReportedAt[(size_t)n] >= newest)
+                {
+                    mlNotes[(size_t)mlCount++] = n;
+                    mlAverage += (float)n;
+                }
             }
+            mlAverage /= (float)mlCount;
         }
-        if (any)
-            return src;
     }
 
-    // cPdct, as before.
-    const uint8_t tag = mlOnline ? 2 : 3;
+    const uint8_t tag = mlCount > 0 ? 1 : (mlOnline ? 2 : 3);
+
+    auto addNote = [&](int note)
+    {
+        if (note < 0 || note > 127)
+            return;
+
+        int best = note;
+        if (mlCount > 0)
+        {
+            int bestDistance = 1000;
+            for (int candidate = note % 12; candidate < 128; candidate += 12)
+            {
+                int distance = 1000;
+                for (int i = 0; i < mlCount; ++i)
+                    distance = std::min(distance, std::abs(candidate - mlNotes[(size_t)i]));
+
+                if (candidate == note && distance == 0)
+                {
+                    best = note; // guitar-ml heard this exact note
+                    break;
+                }
+
+                if (distance < bestDistance
+                    || (distance == bestDistance
+                        && std::abs((float)candidate - mlAverage) < std::abs((float)best - mlAverage)))
+                {
+                    best = candidate;
+                    bestDistance = distance;
+                }
+            }
+        }
+        src[(size_t)best] = tag;
+    };
+
     for (int n : activeNotes)
-        if (n >= 0 && n <= 127) src[(size_t)n] = tag;
+        addNote(n);
     for (const auto& kv : lingeringNotes)
-        if (kv.first >= 0 && kv.first <= 127) src[(size_t)kv.first] = tag;
+        addNote(kv.first);
     return src;
 }
 
