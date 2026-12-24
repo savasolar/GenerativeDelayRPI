@@ -6,7 +6,7 @@
 // Preloaded guitar samples
 struct GuitarSample
 {
-    juce::AudioBuffer<float> buffer;
+    std::vector<int16_t> samples;   // mono, 16-bit as in the WAV file
 };
 
 struct GuitarSampleBank

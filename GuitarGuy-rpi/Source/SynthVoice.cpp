@@ -29,7 +29,7 @@ void SynthVoice::startNote(int midiNoteNumber, float velocity, juce::Synthesiser
     const int index = random.nextInt ((int) variants.size());
     playingSample = &variants[(size_t) index];
 
-	if (playingSample->buffer.getNumSamples() <= 0)
+	if (playingSample->samples.empty())
 	{
 		playingSample = nullptr;
 		clearCurrentNote();
@@ -102,31 +102,28 @@ void SynthVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int sta
 {
     jassert(isPrepared);
 
-    if (!isVoiceActive() || playingSample == nullptr || playingSample->buffer.getNumSamples() <= 0)
+    if (!isVoiceActive() || playingSample == nullptr || playingSample->samples.empty())
         return;
 
     synthBuffer.setSize (outputBuffer.getNumChannels(), numSamples, false, false, true);
     synthBuffer.clear();
 
     const int numOutCh  = synthBuffer.getNumChannels();
-    const int srcFrames = playingSample->buffer.getNumSamples();
-    const int srcChans  = playingSample->buffer.getNumChannels();
+	
+    const int srcFrames = (int) playingSample->samples.size();
 
-    if (srcChans > 0)
+    for (int i = 0; i < numSamples; ++i)
     {
-        for (int i = 0; i < numSamples; ++i)
-        {
-            if (readPos >= srcFrames)
-                break;
+        if (readPos >= srcFrames)
+            break;
 
-            for (int ch = 0; ch < numOutCh; ++ch)
-            {
-                const int sCh = ch % srcChans;
-                synthBuffer.getWritePointer (ch)[i] = playingSample->buffer.getReadPointer (sCh)[readPos];
-            }
+        // 16-bit to float, same value JUCE's WAV reader produced
+        const float s = (float) playingSample->samples[(size_t) readPos] / 32768.0f;
 
-            ++readPos;
-        }
+        for (int ch = 0; ch < numOutCh; ++ch)
+            synthBuffer.getWritePointer (ch)[i] = s;
+
+        ++readPos;
     }
 
     juce::dsp::AudioBlock<float> audioBlock{ synthBuffer };

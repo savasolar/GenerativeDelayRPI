@@ -259,9 +259,20 @@ void GuitarGuyAudioProcessor::loadGuitarSamples()
             if (reader == nullptr)
                 continue;
 
+
+            // Keep only the left channel, as 16-bit integers (left and right are identical).
+            const int numFrames = (int) reader->lengthInSamples;
+            std::vector<int> raw ((size_t) numFrames);
+            int* dest[1] = { raw.data() };
+            reader->read (dest, 1, 0, numFrames, false);
+
             GuitarSample sample;
-            sample.buffer.setSize ((int) reader->numChannels, (int) reader->lengthInSamples);
-            reader->read (&sample.buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+            sample.samples.resize ((size_t) numFrames);
+
+            for (int i = 0; i < numFrames; ++i)
+                sample.samples[(size_t) i] = (int16_t) (raw[(size_t) i] >> 16);
+
+
             sampleBank.sourceSampleRate = reader->sampleRate;
             sampleBank.variants[(size_t) note].push_back (std::move (sample));
             ++loaded;
