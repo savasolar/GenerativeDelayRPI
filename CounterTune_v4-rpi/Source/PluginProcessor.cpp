@@ -214,6 +214,8 @@ PPDAudioProcessor::PPDAudioProcessor()
     // guitar-ml link: background thread, retries every second until the service is up.
     mlClient.start();
 
+    lateLogThread = std::thread ([this] { lateLogThreadMain(); });
+
    #if JucePlugin_Build_Standalone
     // LATENCY: JUCE opens ALSA with 512-sample blocks unless told otherwise.
     // Once the standalone has opened the sound card, demand smaller blocks
@@ -254,6 +256,10 @@ PPDAudioProcessor::PPDAudioProcessor()
 
 PPDAudioProcessor::~PPDAudioProcessor()
 {
+    lateLogStop.store (true);
+    if (lateLogThread.joinable())
+        lateLogThread.join();
+
     mlClient.stop();
     pedalboardControls.stop();
 }
@@ -326,6 +332,8 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     // LATENCY: whatever the sound card's block size, everything below still
     // works in 512-sample blocks (see processBlock).
     juce::ignoreUnused(hostBlockSize);
+    lateLogSkipUntil.store (juce::Time::getHighResolutionTicks()
+                            + 3 * juce::Time::getHighResolutionTicksPerSecond());
     const int samplesPerBlock = kGridSamples;
     gridAudio.setSize(juce::jmax(1, getTotalNumInputChannels(), getTotalNumOutputChannels()), kGridSamples);
     gridAudio.clear();
@@ -461,6 +469,14 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
 {
     juce::ScopedNoDenormals noDenormals;
 
+    // LATE AUDIO LOG: when this callback started, and whether it runs the 512-sample work.
+    const juce::int64 lateT0 = juce::Time::getHighResolutionTicks();
+    static thread_local juce::int64 latePrevStart = 0;
+    static thread_local int lateGapRun = 0;
+    const juce::int64 lateSkipUntil = lateLogSkipUntil.load (std::memory_order_relaxed);
+    const bool lateCheck = lateSkipUntil != 0 && lateT0 >= lateSkipUntil;
+    const bool lateRunsGrid = gridPos + buffer.getNumSamples() >= kGridSamples;
+
    #if JUCE_LINUX
     // LATENCY: JUCE runs the ALSA audio thread at normal priority, so anything
     // else on the Pi can delay it. Make this thread real-time once (needs
@@ -502,6 +518,135 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     midiMessages.clear();
+
+    // LATE AUDIO LOG: record this callback if it took longer than its block's time,
+    // or if it started more than one block's time after the previous one started.
+    // Only numbers are written here; lateLogThreadMain() prints them.
+    {
+        const juce::int64 lateT1 = juce::Time::getHighResolutionTicks();
+        const double lateSr = getSampleRate();
+        const int lateN = buffer.getNumSamples();
+
+        if (lateCheck && lateSr > 0.0 && lateN > 0)
+        {
+            const double lateTps = (double) juce::Time::getHighResolutionTicksPerSecond();
+            const double lateAllowedMs = 1000.0 * lateN / lateSr;
+            const double lateTookMs = 1000.0 * (double) (lateT1 - lateT0) / lateTps;
+            const double lateGapMs = latePrevStart != 0 ? 1000.0 * (double) (lateT0 - latePrevStart) / lateTps : 0.0;
+            const bool lateGap = latePrevStart != 0 && lateGapMs > lateAllowedMs * 1.5;
+            lateGapRun = lateGap ? lateGapRun + 1 : 0;
+            const bool lateSlow = lateTookMs > lateAllowedMs;
+
+            if (lateSlow || lateGap)
+            {
+                const unsigned int w = lateLogWrite.load (std::memory_order_relaxed);
+                const unsigned int r = lateLogRead.load (std::memory_order_acquire);
+
+                if (w - r < (unsigned int) kLateLogRing)
+                {
+                    LateLogEvent& e = lateLogRing[w % (unsigned int) kLateLogRing];
+                    e.atSec = (double) lateT0 / lateTps;
+                    e.tookMs = (float) lateTookMs;
+                    e.allowedMs = (float) lateAllowedMs;
+                    e.gapMs = (float) lateGapMs;
+                    e.lateGap = lateGapRun;
+                    e.samples = lateN;
+                    e.grid = lateRunsGrid ? 1 : 0;
+                    e.slow = lateSlow ? 1 : 0;
+                    lateLogWrite.store (w + 1, std::memory_order_release);
+                }
+                else
+                {
+                    lateLogDropped.fetch_add (1, std::memory_order_relaxed);
+                }
+            }
+        }
+
+        latePrevStart = lateCheck ? lateT0 : 0;
+    }
+}
+
+// LATE AUDIO LOG: background thread. Every 0.25 s it prints the late callbacks the
+// audio thread recorded, at most 10 lines per second (the rest are counted), and
+// checks the sound card's underrun/overrun count.
+void PPDAudioProcessor::lateLogThreadMain()
+{
+    const double tps = (double) juce::Time::getHighResolutionTicksPerSecond();
+    const double t0 = (double) juce::Time::getHighResolutionTicks() / tps;
+    constexpr int kMaxLinesPerSecond = 10;
+    int linesThisSecond = 0, notShown = 0;
+    double secondStart = t0;
+    int lastXruns = -1;
+
+    while (! lateLogStop.load())
+    {
+        std::this_thread::sleep_for (std::chrono::milliseconds (250));
+        const double now = (double) juce::Time::getHighResolutionTicks() / tps;
+
+        if (now - secondStart >= 1.0)
+        {
+            if (notShown > 0)
+                CT_LOG ("LATE AUDIO: " << notShown << " more late callbacks in the last second not shown");
+            const int dropped = lateLogDropped.exchange (0);
+            if (dropped > 0)
+                CT_LOG ("LATE AUDIO: " << dropped << " late callbacks not recorded (log buffer full)");
+            notShown = 0;
+            linesThisSecond = 0;
+            secondStart = now;
+        }
+
+        unsigned int r = lateLogRead.load (std::memory_order_relaxed);
+        const unsigned int w = lateLogWrite.load (std::memory_order_acquire);
+        while (r != w)
+        {
+            const LateLogEvent e = lateLogRing[r % (unsigned int) kLateLogRing];
+            ++r;
+            lateLogRead.store (r, std::memory_order_release);
+
+            if (linesThisSecond >= kMaxLinesPerSecond)
+            {
+                ++notShown;
+                continue;
+            }
+            ++linesThisSecond;
+
+            juce::String gap;
+            gap << juce::String (e.gapMs, 2) << " ms";
+            if (e.lateGap > 1)
+                gap << " (" << e.lateGap << " in a row)";
+
+            CT_LOG ("LATE AUDIO: t=" << juce::String (e.atSec - t0, 2) << " s, "
+                    << (e.slow ? "callback too slow" : "callback started late")
+                    << ": took " << juce::String (e.tookMs, 2) << " ms, allowed "
+                    << juce::String (e.allowedMs, 2) << " ms (" << e.samples << " samples)"
+                    << ", 512-sample work " << (e.grid ? "yes" : "no")
+                    << ", gap since previous start " << gap);
+        }
+
+       #if JucePlugin_Build_Standalone
+        // The ALSA device counts real output underruns and input overruns.
+        // (AudioDeviceManager::getXRunCount is not used: it adds JUCE's own guesses.)
+        // Not touched for the first seconds, while the sound card is being (re)opened.
+        const juce::int64 skipUntil = lateLogSkipUntil.load();
+        const bool skipping = skipUntil == 0
+            || juce::Time::getHighResolutionTicks() < skipUntil + juce::Time::getHighResolutionTicksPerSecond() / 2;
+
+        int xruns = -1;
+        if (! skipping)
+            if (auto* holder = juce::StandalonePluginHolder::getInstance())
+                if (auto* dev = holder->deviceManager.getCurrentAudioDevice())
+                    xruns = dev->getXRunCount();
+
+        if (xruns < 0 || lastXruns < 0 || xruns < lastXruns)
+            lastXruns = xruns;
+        else if (xruns > lastXruns)
+        {
+            CT_LOG ("LATE AUDIO: t=" << juce::String (now - t0, 2) << " s, sound card underruns/overruns +"
+                    << (xruns - lastXruns) << " (total " << xruns << ")");
+            lastXruns = xruns;
+        }
+       #endif
+    }
 }
 
 // The original processBlock, unchanged: always called with 512 samples.

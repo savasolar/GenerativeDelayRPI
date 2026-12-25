@@ -12,6 +12,7 @@
 #include "PedalboardControls.h"
 #include "MlPitchClient.h"
 #include <array>
+#include <thread>
 
 class PPDAudioProcessor  : public juce::AudioProcessor
 {
@@ -244,6 +245,29 @@ private:
 
     PedalboardControls pedalboardControls;
 
+    // LATE AUDIO LOG: finds callbacks that ran late, so crackles can be checked
+    // against missed audio deadlines. The audio thread only writes numbers into
+    // a lock-free ring; lateLogThread prints them with CT_LOG.
+    struct LateLogEvent
+    {
+        double atSec = 0.0;     // seconds since the log thread started
+        float tookMs = 0.0f;    // time spent inside this processBlock call
+        float allowedMs = 0.0f; // this block's time: numSamples / sample rate
+        float gapMs = 0.0f;     // from the previous callback's start to this one's start
+        int lateGap = 0;        // how many callback starts in a row were more than one block apart
+        int samples = 0;
+        int grid = 0;           // 1 if this callback ran the 512-sample work
+        int slow = 0;           // 1 if tookMs > allowedMs
+    };
+    static constexpr int kLateLogRing = 64;
+    LateLogEvent lateLogRing[kLateLogRing];
+    std::atomic<unsigned int> lateLogWrite { 0 };
+    std::atomic<unsigned int> lateLogRead { 0 };
+    std::atomic<int> lateLogDropped { 0 };
+    std::atomic<juce::int64> lateLogSkipUntil { 0 }; // high-res ticks; callbacks before this are not checked
+    std::atomic<bool> lateLogStop { false };
+    std::thread lateLogThread;
+    void lateLogThreadMain();
 
 
 
