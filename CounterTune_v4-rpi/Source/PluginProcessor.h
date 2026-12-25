@@ -43,13 +43,10 @@ public:
 
     std::vector<int> getDetectedNotes() const;
 
-    std::vector<std::pair<juce::String, double>> getEstimatedKeys() const;
-
     std::vector<int> getSoundingNotes() const;
 
 
     // Pot-driven params (atomics). Same names processBlock / syncPpd already call.
-    float getChaosFloat() const { return chaosAtomic.load(std::memory_order_relaxed) * 0.25f; }
     void setChaosFloat(float v) { chaosAtomic.store(juce::jlimit(0.0f, 1.0f, v), std::memory_order_relaxed); }
 
     float getBloomFloat() const { return bloomAtomic.load(std::memory_order_relaxed); }
@@ -166,8 +163,6 @@ private:
     std::array<uint8_t, 128> computePoolSources(double now) const;
 	
     std::vector<int> detectedNotes;
-    std::vector<int> availableNotes;
-    std::vector<std::pair<juce::String, double>> estimatedKeys;
 
     juce::Random noteRandom;
 
@@ -191,14 +186,6 @@ private:
     // APVTS removed — pots + atomics own Chaos/Bloom/TimeMs/Mix/Stereo.
 
 
-
-
-
-    // EQ-LIKE CHAOS CONTROL
-
-
-    int chaosBandwidth = 0;
-    float chaosMidpoint = 0.2f;
 
 
 

@@ -14,166 +14,6 @@
  #include <sched.h>
 #endif
 
-namespace
-{
-    constexpr const char* NOTE_NAMES[12] = {
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
-    };
-
-    constexpr std::array<double, 12> MAJOR_PROFILE = {
-        6.35, 2.23, 3.48, 2.33, 4.38, 4.09,
-        2.52, 5.19, 2.39, 3.66, 2.29, 2.88
-    };
-    constexpr std::array<double, 12> MINOR_PROFILE = {
-        6.33, 2.68, 3.52, 5.38, 2.60, 3.53,
-        2.54, 4.75, 3.98, 2.69, 3.34, 3.17
-    };
-
-    std::array<double, 12> notesToPitchClassHistogram(const std::vector<int>& midiNotes)
-    {
-        std::array<double, 12> histogram{};
-        histogram.fill(0.0);
-        for (int note : midiNotes)
-        {
-            const int pc = ((note % 12) + 12) % 12;
-            histogram[(size_t)pc] += 1.0;
-        }
-        return histogram;
-    }
-
-    double correlate(const std::array<double, 12>& histogram, int tonic,
-        const std::array<double, 12>& profile)
-    {
-        std::array<double, 12> rotated{};
-        for (int i = 0; i < 12; ++i)
-            rotated[(size_t)((tonic + i) % 12)] = profile[(size_t)i];
-
-        const double histMean = std::accumulate(histogram.begin(), histogram.end(), 0.0) / 12.0;
-        const double profMean = std::accumulate(rotated.begin(), rotated.end(), 0.0) / 12.0;
-
-        double num = 0.0, histSS = 0.0, profSS = 0.0;
-        for (int i = 0; i < 12; ++i)
-        {
-            const double hd = histogram[(size_t)i] - histMean;
-            const double pd = rotated[(size_t)i] - profMean;
-            num += hd * pd;
-            histSS += hd * hd;
-            profSS += pd * pd;
-        }
-
-        if (histSS == 0.0 || profSS == 0.0)
-            return 0.0;
-
-        return num / std::sqrt(histSS * profSS);
-    }
-
-    std::vector<std::pair<juce::String, double>> estimateKey(const std::vector<int>& midiNotes, int topN = 5)
-    {
-        if (midiNotes.empty())
-            return {};
-
-        const auto histogram = notesToPitchClassHistogram(midiNotes);
-
-        std::vector<std::pair<juce::String, double>> scores;
-        scores.reserve(24);
-
-        for (int tonic = 0; tonic < 12; ++tonic)
-        {
-            const juce::String majName = juce::String(NOTE_NAMES[tonic]) + "maj";
-            const juce::String minName = juce::String(NOTE_NAMES[tonic]) + "min";
-
-            scores.emplace_back(majName, correlate(histogram, tonic, MAJOR_PROFILE));
-            scores.emplace_back(minName, correlate(histogram, tonic, MINOR_PROFILE));
-        }
-
-        std::sort(scores.begin(), scores.end(),
-            [](const auto& a, const auto& b) { return a.second > b.second; });
-
-        if (static_cast<int>(scores.size()) > topN)
-            scores.resize(static_cast<size_t>(topN));
-
-        return scores;
-    }
-
-    constexpr int MAJOR_DEG[7] = { 0, 2, 4, 5, 7, 9, 11 };
-    constexpr int MINOR_DEG[7] = { 0, 2, 3, 5, 7, 8, 10 };
-
-    bool parseKeyName(const juce::String& name, int& tonic, bool& minor)
-    {
-        if (name.endsWith("maj"))
-            minor = false;
-        else if (name.endsWith("min"))
-            minor = true;
-        else
-            return false;
-
-        const juce::String root = name.dropLastCharacters(3);
-        for (int i = 0; i < 12; ++i)
-        {
-            if (root == NOTE_NAMES[i])
-            {
-                tonic = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Every scale degree in a window centered on the detected-note range,
-    // never thinner than one octave.
-    std::vector<int> realizeScale(int tonic, bool minor, const std::vector<int>& midiNotes)
-    {
-        if (midiNotes.empty())
-            return {};
-
-        bool inScale[12] = {};
-        const int* deg = minor ? MINOR_DEG : MAJOR_DEG;
-        for (int i = 0; i < 7; ++i)
-            inScale[(tonic + deg[i]) % 12] = true;
-
-        const int detLo = *std::min_element(midiNotes.begin(), midiNotes.end());
-        const int detHi = *std::max_element(midiNotes.begin(), midiNotes.end());
-        const double center = 0.5 * (double)(detLo + detHi);
-        const int span = std::max(detHi - detLo, 12);
-        const int lo = (int)std::floor(center - 0.5 * (double)span);
-        const int hi = (int)std::ceil(center + 0.5 * (double)span);
-
-        std::vector<int> out;
-        out.reserve((size_t)((hi - lo) / 2 + 2));
-        for (int n = lo; n <= hi; ++n)
-        {
-            const int pc = ((n % 12) + 12) % 12;
-            if (inScale[pc])
-                out.push_back(n);
-        }
-        return out;
-    }
-
-    juce::String formatNoteList(const std::vector<int>& notes)
-    {
-        juce::String s("[");
-        for (size_t i = 0; i < notes.size(); ++i)
-        {
-            if (i > 0)
-                s += ", ";
-            s += juce::String(notes[i]);
-        }
-        s += "]";
-        return s;
-    }
-
-    juce::String formatRealizedKey(const juce::String& keyName, const std::vector<int>& midiNotes)
-    {
-        int tonic = 0;
-        bool minor = false;
-        if (!parseKeyName(keyName, tonic, minor))
-            return keyName;
-
-        return keyName + " " + formatNoteList(realizeScale(tonic, minor, midiNotes));
-    }
-
-} // namespace
-
 PPDAudioProcessor::PPDAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
      : AudioProcessor (BusesProperties()
@@ -368,7 +208,6 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     activeNotes.clear();
     pendingOnsets.clear();
     lingeringNotes.clear();
-    availableNotes.clear();
     soundingNotes.clear();
 	
 	mlHasResult = false;
@@ -822,7 +661,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
         // it never starts one. So at switch-ON, only a note being played
         // makes echoes, and the memory still shapes which notes they use.
         const bool notePlaying = !activeNotes.empty() || mpPitch > 0.0 || monoHoldRemainingMs > 0.0;
-        const bool remembered  = !detectedNotes.empty() || !availableNotes.empty();
+        const bool remembered  = !detectedNotes.empty();
         triggerCycle = notePlaying || (triggerCycle && remembered);
     }
 
@@ -880,18 +719,15 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             const char* chosenFrom = "";
             {
                 const juce::ScopedLock sl(detectedNotesLock);
-                const bool forceZeroChaos = noteRandom.nextFloat() < 0.4f;  // 40% chance of zero chaos
-                if (forceZeroChaos && !detectedNotes.empty())
+                if (!detectedNotes.empty())
                     chosenNote = detectedNotes[(size_t)noteRandom.nextInt((int)detectedNotes.size())];
-                else if (!availableNotes.empty())
-                    chosenNote = availableNotes[(size_t)noteRandom.nextInt((int)availableNotes.size())];
                 if (chosenNote >= 0 && chosenNote <= 127)
                 {
                     const uint8_t src = poolSource[(size_t)chosenNote];
                     chosenFrom = src == 1 ? "cPdct (octave from guitar-ml)"
                                : src == 2 ? "cPdct (guitar-ml has no notes yet)"
                                : src == 3 ? "cPdct (guitar-ml offline)"
-                               : "key/scale (Chaos)";
+                               : "";
                 }
             }
 
@@ -915,6 +751,27 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
             if (chosenNote < 0 || chosenNote > 127)
                 chosenNote = 0;
+
+            // OME (octave modulation event): same chance as an RME, rolled separately.
+            // Shifts this one echo by an octave, up or down (50/50). If that would go
+            // outside GuitarGuy's playable range (MIDI 30 to 95), the note is left as it is.
+            const int unshiftedNote = chosenNote;
+            const char* omeText = "";
+            const float omeChance = chaosAtomic.load(std::memory_order_relaxed) * (2.0f / 3.0f);
+            if (noteRandom.nextFloat() < omeChance)
+            {
+                const int omeShift = noteRandom.nextBool() ? 12 : -12;
+                const int shifted = unshiftedNote + omeShift;
+                if (shifted >= 30 && shifted <= 95)
+                {
+                    chosenNote = shifted;
+                    omeText = omeShift > 0 ? "   | OME: +12" : "   | OME: -12";
+                }
+                else
+                {
+                    omeText = "   | OME: none (out of range)";
+                }
+            }
 
             bool needRetriggerOff = false;
             {
@@ -960,14 +817,14 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
 
             // DBG: NOTE ON: chosenNote   | VELOCITY: velocity
-	        CT_LOG ("NOTE ON: " << chosenNote << "   | VELOCITY: " << (int) (juce::uint8) velocity << "   | FROM: " << chosenFrom);
+	        CT_LOG ("NOTE ON: " << chosenNote << "   | VELOCITY: " << (int) (juce::uint8) velocity << "   | FROM: " << chosenFrom << omeText);
 
             notesStartedThisBlock.insert(chosenNote);
             {
                 const juce::ScopedLock sl(detectedNotesLock);
                 soundingNotes.push_back({ chosenNote, 80.0 + (double)getBloomFloat() * 2920.0 });
             }
-            lastChosenNote = chosenNote;
+            lastChosenNote = unshiftedNote;
 
 //            DBG("test" + juce::String(testN));
 //            ++testN;
@@ -1143,84 +1000,6 @@ void PPDAudioProcessor::syncPpd()
             detectedNotes.push_back(n);
     mlClient.publishPool(poolSource); // for the debug log (lock-free)
 
-    /*
-    juce::String notesStr;
-    for (size_t i = 0; i < detectedNotes.size(); ++i)
-    {
-        if (i > 0)
-            notesStr += ", ";
-        notesStr += juce::String(detectedNotes[i]);
-    }*/
-
-//    DBG("--------------------------------------------------------------------------------");
-
-    //DBG("Detected Notes updated.");
-//    DBG("Detected notes:  " + /*notesStr*/formatNoteList(detectedNotes));
-
-    estimatedKeys = detectedNotes.empty() ? std::vector<std::pair<juce::String, double>>{} : estimateKey(detectedNotes, 5);
-
-    //DBG("Estimated Keys updated");
-    //DBG("Scale 1: " + (estimatedKeys.size() > 0 ? formatRealizedKey(estimatedKeys[0].first, detectedNotes) : juce::String()));
-    //DBG("Scale 2: " + (estimatedKeys.size() > 1 ? formatRealizedKey(estimatedKeys[1].first, detectedNotes) : juce::String()));
-    //DBG("Scale 3: " + (estimatedKeys.size() > 2 ? formatRealizedKey(estimatedKeys[2].first, detectedNotes) : juce::String()));
-    //DBG("Scale 4: " + (estimatedKeys.size() > 3 ? formatRealizedKey(estimatedKeys[3].first, detectedNotes) : juce::String()));
-    //DBG("Scale 5: " + (estimatedKeys.size() > 4 ? formatRealizedKey(estimatedKeys[4].first, detectedNotes) : juce::String()));
-
-    //DBG("Deduplicating...");
-    // Conjoin detectedNotes with the realized scale for each of the (up to 5) estimated keys, then dedupe left to right, keeping first-seen order.
-    std::vector<int> notePool = detectedNotes;
-    for (size_t i = 0; i < estimatedKeys.size() && i < 5; ++i)
-    {
-        int tonic = 0;
-        bool minor = false;
-        if (parseKeyName(estimatedKeys[i].first, tonic, minor))
-        {
-            const auto scaleNotes = realizeScale(tonic, minor, detectedNotes);
-            notePool.insert(notePool.end(), scaleNotes.begin(), scaleNotes.end());
-        }
-    }
-    std::vector<int> dedupedNotePool;
-    dedupedNotePool.reserve(notePool.size());
-    for (int n : notePool)
-    {
-        if (std::find(dedupedNotePool.begin(), dedupedNotePool.end(), n) == dedupedNotePool.end())
-            dedupedNotePool.push_back(n);
-    }
-    notePool = std::move(dedupedNotePool);
-//    DBG("Available notes: " + formatNoteList(notePool));
-
-    const int N = (int)notePool.size();
-    const int D = (int)detectedNotes.size();
-    const float p = getChaosFloat();
-    const float m = chaosMidpoint;
-
-    if (p <= m)
-        chaosBandwidth = D + (int)std::round(p * (float)(N - D));
-    else
-        chaosBandwidth = D + (int)std::round(m * (float)(N - D));
-
-    if (chaosBandwidth > N) chaosBandwidth = N;
-    if (chaosBandwidth < 0) chaosBandwidth = 0;
-
-    int incrementUnit = 0;
-    if (p > m)
-        incrementUnit = (int)std::round((p - m) / (1.0f - m) * (float)(N - chaosBandwidth));
-
-    if (incrementUnit + chaosBandwidth > N)
-        incrementUnit = N - chaosBandwidth;
-    if (incrementUnit < 0)
-        incrementUnit = 0;
-
-    availableNotes.clear();
-    if (chaosBandwidth > 0)
-        availableNotes.assign(notePool.begin() + incrementUnit, notePool.begin() + incrementUnit + chaosBandwidth);
-
-//    DBG("Chaotic subset:  " + formatNoteList(availableNotes));
-
-
-
-
-
 
 }
 
@@ -1360,12 +1139,6 @@ std::vector<int> PPDAudioProcessor::getDetectedNotes() const
 {
     const juce::ScopedLock sl(detectedNotesLock);
     return detectedNotes;
-}
-
-std::vector<std::pair<juce::String, double>> PPDAudioProcessor::getEstimatedKeys() const
-{
-    const juce::ScopedLock sl(detectedNotesLock);
-    return estimatedKeys;
 }
 
 std::vector<int> PPDAudioProcessor::getSoundingNotes() const
