@@ -372,7 +372,7 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
             const double lateAllowedMs = 1000.0 * lateN / lateSr;
             const double lateTookMs = 1000.0 * (double) (lateT1 - lateT0) / lateTps;
             const double lateGapMs = latePrevStart != 0 ? 1000.0 * (double) (lateT0 - latePrevStart) / lateTps : 0.0;
-            const bool lateGap = latePrevStart != 0 && lateGapMs > lateAllowedMs * 1.5;
+            const bool lateGap = latePrevStart != 0 && lateGapMs > lateAllowedMs * 2.5;
             lateGapRun = lateGap ? lateGapRun + 1 : 0;
             const bool lateSlow = lateTookMs > lateAllowedMs;
 
