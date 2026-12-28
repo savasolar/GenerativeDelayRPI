@@ -17,7 +17,7 @@ GuitarGuyAudioProcessor::GuitarGuyAudioProcessor()
 {
     loadGuitarSamples();
 
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 32; ++i)
     {
         auto* voice = new SynthVoice();
 	voice->setSampleBank (&sampleBank);
@@ -151,16 +151,28 @@ void GuitarGuyAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
 	}
     }
 
+    const double logT0 = juce::Time::getMillisecondCounterHiRes();
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
+    const double logMs = juce::Time::getMillisecondCounterHiRes() - logT0;
 
-//    int highest = -1;
-//    for (int i = 0; i < synth.getNumVoices(); ++i)
-//    {
-//	auto* voice = synth.getVoice(i);
-//	if (voice != nullptr && voice->isVoiceActive())
-//	    highest = juce::jmax(highest, voice->getCurrentlyPlayingNote());
-//    }
-//    displayNoteClass.store(highest < 0 ? -1 : (highest % 12), std::memory_order_relaxed);
+    static int logVoices = 0, logSamples = 0, logBlocks = 0;
+    static double logSumMs = 0.0, logMaxMs = 0.0;
+    int logActive = 0;
+    for (int i = 0; i < synth.getNumVoices(); ++i)
+        if (synth.getVoice (i)->isVoiceActive()) ++logActive;
+    logVoices = juce::jmax (logVoices, logActive);
+    logSumMs += logMs;
+    logMaxMs = juce::jmax (logMaxMs, logMs);
+    ++logBlocks;
+    logSamples += buffer.getNumSamples();
+    if (logSamples >= (int) getSampleRate())
+    {
+        if (logVoices > 0)
+            fprintf (stderr, "[CounterTune] GUITARGUY: voices max %d of 32, cut off %d, avg %.2f ms, max %.2f ms\n",
+                     logVoices, synth.logCutOff, logSumMs / logBlocks, logMaxMs);
+        logVoices = logSamples = logBlocks = synth.logCutOff = 0;
+        logSumMs = logMaxMs = 0.0;
+    }
 
     int highest = -1;
 #if JUCE_DEBUG

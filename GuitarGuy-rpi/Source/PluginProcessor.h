@@ -9,6 +9,7 @@ class GuitarSynthesiser : public juce::Synthesiser
 {
 public:
     static constexpr int kStereoPanCc = 10;
+    int logCutOff = 0;
 
     void handleController (int midiChannel, int controllerNumber, int controllerValue) override
     {
@@ -30,6 +31,8 @@ public:
 	    if (sound->appliesToNote(midiNoteNumber) && sound->appliesToChannel(midiChannel))
 	    {
 		auto* voice = findFreeVoice(sound, midiChannel, midiNoteNumber, isNoteStealingEnabled());
+		if (voice != nullptr && voice->isVoiceActive())
+		    ++logCutOff;
 
 		if (auto* gv = dynamic_cast<SynthVoice*>(voice)) gv->setPan(nextNotePan);
 

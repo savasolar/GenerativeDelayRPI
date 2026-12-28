@@ -897,6 +897,17 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     dryWetMixer.setWetMixProportion(getMixFloat());
     dryWetMixer.mixWetSamples(block);
 
+    static int logSamples = 0;
+    static float logPeak = 0.0f;
+    logPeak = juce::jmax(logPeak, buffer.getMagnitude(0, buffer.getNumSamples()));
+    logSamples += buffer.getNumSamples();
+    if (logSamples >= (int) currentSampleRate)
+    {
+        CT_LOG("OUTPUT: peak " << juce::String(logPeak, 3));
+        logSamples = 0;
+        logPeak = 0.0f;
+    }
+
 #ifdef DEMO_BUILD
     applyDemoFade(buffer);
 #endif
