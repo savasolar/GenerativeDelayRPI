@@ -55,6 +55,7 @@ PPDAudioProcessor::PPDAudioProcessor()
     mlClient.start();
 
     lateLogThread = std::thread ([this] { lateLogThreadMain(); });
+    pitchThread = std::thread ([this] { pitchThreadMain(); });
 
    #if JucePlugin_Build_Standalone
     // LATENCY: JUCE opens ALSA with 512-sample blocks unless told otherwise.
@@ -96,6 +97,11 @@ PPDAudioProcessor::PPDAudioProcessor()
 
 PPDAudioProcessor::~PPDAudioProcessor()
 {
+    pitchStop.store (true);
+    pitchWake.signal();
+    if (pitchThread.joinable())
+        pitchThread.join();
+
     lateLogStop.store (true);
     if (lateLogThread.joinable())
         lateLogThread.join();
@@ -169,15 +175,16 @@ void PPDAudioProcessor::changeProgramName (int index, const juce::String& newNam
 
 void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
 {
-    // LATENCY: whatever the sound card's block size, everything below still
-    // works in 512-sample blocks (see processBlock).
-    juce::ignoreUnused(hostBlockSize);
     lateLogSkipUntil.store (juce::Time::getHighResolutionTicks()
                             + 3 * juce::Time::getHighResolutionTicksPerSecond());
-    const int samplesPerBlock = kGridSamples;
-    gridAudio.setSize(juce::jmax(1, getTotalNumInputChannels(), getTotalNumOutputChannels()), kGridSamples);
-    gridAudio.clear();
-    gridPos = 0;
+    // GuitarGuy is prepared for at least 512 samples, as before; audio now runs
+    // at the sound card's block size (128).
+    const int samplesPerBlock = juce::jmax(512, hostBlockSize);
+    preparedBlockSize = samplesPerBlock;
+
+    const std::lock_guard<std::mutex> pitchGuard(pitchMutex);
+    pitchFifo.reset();
+    pitchChannels = juce::jlimit(1, 2, juce::jmax(getTotalNumInputChannels(), 1));
 
     // monophonic pitch detector setup
     dywapitch_inittracking(&mpPitchTracker);
@@ -203,7 +210,7 @@ void PPDAudioProcessor::prepareToPlay(double sampleRate, int hostBlockSize)
     // guitar-ml: restart its clock with cPdct's (both count samples from here).
     mlClient.reset(sampleRate);
 
-    const juce::ScopedLock sl(detectedNotesLock);
+    const PriorityLock::ScopedLock sl(detectedNotesLock);
 
     activeNotes.clear();
     pendingOnsets.clear();
@@ -265,7 +272,7 @@ void PPDAudioProcessor::releaseResources()
         // but the inner plugin was never told those notes are off. Flush real
         // note-offs now, while it's still prepared, so it doesn't keep holding
         // them (which is what stacks extra un-released voices on restart).
-        const juce::ScopedLock sl2(detectedNotesLock);
+        const PriorityLock::ScopedLock sl2(detectedNotesLock);
         if (!soundingNotes.empty())
         {
             juce::MidiBuffer allNotesOff;
@@ -308,13 +315,13 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
 {
     juce::ScopedNoDenormals noDenormals;
 
-    // LATE AUDIO LOG: when this callback started, and whether it runs the 512-sample work.
+    // LATE AUDIO LOG: when this callback started.
     const juce::int64 lateT0 = juce::Time::getHighResolutionTicks();
     static thread_local juce::int64 latePrevStart = 0;
     static thread_local int lateGapRun = 0;
     const juce::int64 lateSkipUntil = lateLogSkipUntil.load (std::memory_order_relaxed);
     const bool lateCheck = lateSkipUntil != 0 && lateT0 >= lateSkipUntil;
-    const bool lateRunsGrid = gridPos + buffer.getNumSamples() >= kGridSamples;
+    const bool lateRunsGrid = false;
 
    #if JUCE_LINUX
     // LATENCY: JUCE runs the ALSA audio thread at normal priority, so anything
@@ -330,31 +337,9 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     }
    #endif
 
-    // LATENCY: the sound card can now use small blocks, but the pedal still
-    // hears and plays in 512-sample blocks, exactly as before. Each incoming
-    // sample goes into gridAudio and the sample that was there (already
-    // processed) comes out. Every 512 samples, processGrid() runs the original
-    // processing on the full 512. So the sound is the old sound, 512 samples later.
-    const int numSamples = buffer.getNumSamples();
-    const int numCh = juce::jmin(buffer.getNumChannels(), gridAudio.getNumChannels());
-
-    for (int start = 0; start < numSamples; )
-    {
-        const int n = juce::jmin(numSamples - start, kGridSamples - gridPos);
-
-        for (int ch = 0; ch < numCh; ++ch)
-            std::swap_ranges(buffer.getWritePointer(ch, start), buffer.getWritePointer(ch, start) + n,
-                             gridAudio.getWritePointer(ch, gridPos));
-
-        start += n;
-        gridPos += n;
-
-        if (gridPos == kGridSamples)
-        {
-            processGrid(gridAudio, gridMidi);
-            gridPos = 0;
-        }
-    }
+    // LATENCY: audio is processed directly at the sound card's block size, with
+    // no 512-sample grid delay. Pitch detection runs on pitchThread.
+    processGrid(buffer, midiMessages);
 
     midiMessages.clear();
 
@@ -402,6 +387,116 @@ void PPDAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         }
 
         latePrevStart = lateCheck ? lateT0 : 0;
+    }
+}
+
+// BACKGROUND PITCH DETECTION thread. Waits until the audio thread has handed
+// over 512 samples, then analyses them exactly as the audio thread used to.
+void PPDAudioProcessor::pitchThreadMain()
+{
+    int filled = 0;
+
+    while (! pitchStop.load())
+    {
+        pitchWake.wait (100);
+
+        const std::lock_guard<std::mutex> pitchGuard(pitchMutex);
+
+        while (! pitchStop.load() && filled + pitchFifo.getNumReady() >= kPitchBlockSamples)
+        {
+            int s1, n1, s2, n2;
+            pitchFifo.prepareToRead(kPitchBlockSamples - filled, s1, n1, s2, n2);
+            for (int ch = 0; ch < pitchBlock.getNumChannels(); ++ch)
+            {
+                if (n1 > 0) pitchBlock.copyFrom(ch, filled, pitchRing, ch, s1, n1);
+                if (n2 > 0) pitchBlock.copyFrom(ch, filled + n1, pitchRing, ch, s2, n2);
+            }
+            pitchFifo.finishedRead(n1 + n2);
+            filled += n1 + n2;
+
+            if (filled == kPitchBlockSamples)
+            {
+                analysePitchBlock();
+                filled = 0;
+            }
+        }
+    }
+}
+
+// The pitch detection that used to run in processGrid, unchanged, on 512 samples.
+void PPDAudioProcessor::analysePitchBlock()
+{
+    const int numSamples = kPitchBlockSamples;
+    juce::AudioBuffer<float>& buffer = pitchBlock;
+    const int totalNumInputChannels = pitchChannels;
+
+    // MONO-PHONIC PITCH DETECTION
+
+    // step 1: mix to mono...
+    juce::AudioBuffer<float> monoBlock(1, numSamples);
+    monoBlock.clear();
+
+    // RPI's input audio is already mono, so averaging it against an empty second channel only quiets it
+    if (buffer.getNumChannels() > 0)
+        monoBlock.copyFrom(0, 0, buffer, 0, 0, numSamples);
+
+    // ... mono block noise gate ...
+    if (monoBlock.getRMSLevel(0, 0, numSamples) < 0.01f)
+	monoBlock.clear();
+
+    auto* monoData = monoBlock.getReadPointer(0);
+
+    // ... mid-res mp-pd ...
+    int mpAnalysisSpaceLeft = mpAnalysisBuffer.getNumSamples() - mpPitchDetectorFillPos;
+    int mpAnalysisToCopy = juce::jmin(mpAnalysisSpaceLeft, numSamples);
+    mpAnalysisBuffer.copyFrom(0, mpPitchDetectorFillPos, monoData, mpAnalysisToCopy);
+    mpPitchDetectorFillPos += mpAnalysisToCopy;
+
+    if (mpPitchDetectorFillPos >= mpAnalysisBuffer.getNumSamples())
+    {
+	std::array<double, 1024> doubleSamples;
+	for (int i = 0; i < 1024; ++i)
+            doubleSamples[i] = mpAnalysisBuffer.getSample(0, i);
+
+    const double detectedPitch = dywapitch_computepitch(&mpPitchTracker, doubleSamples.data(), 0, 1024)
+                                 * (getSampleRate() / 44100.0);
+    {
+        const PriorityLock::ScopedLock sl(detectedNotesLock);
+        mpPitch = detectedPitch;
+        if (mpPitch > 20.0 && mpPitch < 5000.0)
+        {
+            lastValidPitch = mpPitch;
+            monoHoldRemainingMs = kMonoHoldMs;
+        }
+    }
+
+        mpPitchDetectorFillPos = 0;
+    }
+
+    // POLY-PHONIC PITCH DETECTION
+
+    const int numCh = juce::jmax(1, totalNumInputChannels);
+    const size_t needed = (size_t)numSamples * (size_t)numCh;
+    if (pdctScratch.size() < needed)
+        pdctScratch.resize(needed);
+
+    const double detectorGain = juce::Decibels::decibelsToGain(6.0);
+
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        const float* src = (ch < totalNumInputChannels) ? buffer.getReadPointer(ch) : nullptr;
+
+        for (int i = 0; i < numSamples; ++i)
+            pdctScratch[(size_t)i * (size_t)numCh + (size_t)ch] = (src != nullptr) ? (double)src[i] * detectorGain : 0.0;
+    }
+
+    pdct.process(pdctScratch.data(), numSamples, numCh);
+
+    // Promote any pending notes that have now been continuously present
+    // long enough.  This is the only place that adds notes to activeNotes.
+    {
+        const PriorityLock::ScopedLock sl(detectedNotesLock);
+        tickPpd();
     }
 }
 
@@ -488,7 +583,7 @@ void PPDAudioProcessor::lateLogThreadMain()
     }
 }
 
-// The original processBlock, unchanged: always called with 512 samples.
+// The original processBlock, minus pitch detection (now on pitchThread).
 void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
 
@@ -498,91 +593,34 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
 
 
-    auto totalNumInputChannels = getTotalNumInputChannels();
 
 
 
-    // MONO-PHONIC PITCH DETECTION
-
-    // step 1: mix to mono...
-    juce::AudioBuffer<float> monoBlock(1, numSamples);
-    monoBlock.clear();
-
-
-
-
-
-//    const int numChannels = juce::jmin(getTotalNumInputChannels(), buffer.getNumChannels());
-//    for (int ch = 0; ch < numChannels; ++ch)
-//	monoBlock.addFrom(0, 0, buffer, ch, 0, numSamples);
-
-//    if (numChannels > 0) monoBlock.applyGain(1.0f / numChannels);
-
-    // RPI's input audio is already mono, so averaging it against an empty second channel only quiets it
-    if (buffer.getNumChannels() > 0)
-        monoBlock.copyFrom(0, 0, buffer, 0, 0, numSamples);
-
-
-
-
-
-    // ... mono block noise gate ...
-    if (monoBlock.getRMSLevel(0, 0, numSamples) < 0.01f)
-	monoBlock.clear();
-
-    auto* monoData = monoBlock.getReadPointer(0);
-
-    for (int i = 0; i < numSamples; ++i)
+    // BACKGROUND PITCH DETECTION: copy the dry input for pitchThread (lock-free,
+    // never waits). pitchThread runs dywapitch and cPdct on it.
+    if (buffer.getNumChannels() > 0 && numSamples > 0)
     {
-        const double s = (double)monoData[i];
-        velSumSq += s * s;
-        ++velSamples;
-    }
-
-    // ... mid-res mp-pd ...
-    int mpAnalysisSpaceLeft = mpAnalysisBuffer.getNumSamples() - mpPitchDetectorFillPos;
-    int mpAnalysisToCopy = juce::jmin(mpAnalysisSpaceLeft, numSamples);
-    mpAnalysisBuffer.copyFrom(0, mpPitchDetectorFillPos, monoData, mpAnalysisToCopy);
-    mpPitchDetectorFillPos += mpAnalysisToCopy;
-
-    if (mpPitchDetectorFillPos >= mpAnalysisBuffer.getNumSamples())
-    {
-	std::array<double, 1024> doubleSamples;
-	for (int i = 0; i < 1024; ++i)
-            doubleSamples[i] = mpAnalysisBuffer.getSample(0, i);
-
-    mpPitch = dywapitch_computepitch(&mpPitchTracker, doubleSamples.data(), 0, 1024);
-    mpPitch *= (getSampleRate() / 44100.0);
-    if (mpPitch > 20.0 && mpPitch < 5000.0)
-    {
-        lastValidPitch = mpPitch;
-        monoHoldRemainingMs = kMonoHoldMs;
-    }
-
-//    DBG(juce::String(frequencyToMidiNote((float)mpPitch)));
-
-        mpPitchDetectorFillPos = 0;
-//	mpPitch = 0.0;
-    }
-
-
-
-
-    // POLY-PHONIC PITCH DETECTION
-
-    const int numCh = juce::jmax(1, totalNumInputChannels);
-    const size_t needed = (size_t)numSamples * (size_t)numCh;
-    if (pdctScratch.size() < needed)
-        pdctScratch.resize(needed);
-
-    const double detectorGain = juce::Decibels::decibelsToGain(6.0);
-
-    for (int ch = 0; ch < numCh; ++ch)
-    {
-        const float* src = (ch < totalNumInputChannels) ? buffer.getReadPointer(ch) : nullptr;
-
-        for (int i = 0; i < numSamples; ++i)
-            pdctScratch[(size_t)i * (size_t)numCh + (size_t)ch] = (src != nullptr) ? (double)src[i] * detectorGain : 0.0;
+        int s1, n1, s2, n2;
+        pitchFifo.prepareToWrite(numSamples, s1, n1, s2, n2);
+        if (n1 + n2 == numSamples)
+        {
+            for (int ch = 0; ch < pitchRing.getNumChannels(); ++ch)
+            {
+                if (ch < buffer.getNumChannels())
+                {
+                    const float* src = buffer.getReadPointer(ch);
+                    if (n1 > 0) pitchRing.copyFrom(ch, s1, src, n1);
+                    if (n2 > 0) pitchRing.copyFrom(ch, s2, src + n1, n2);
+                }
+                else
+                {
+                    if (n1 > 0) pitchRing.clear(ch, s1, n1);
+                    if (n2 > 0) pitchRing.clear(ch, s2, n2);
+                }
+            }
+            pitchFifo.finishedWrite(numSamples);
+            pitchWake.signal();
+        }
     }
 
 	// guitar-ml hears the same dry input as cPdct, before any processing (and
@@ -590,20 +628,27 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     if (buffer.getNumChannels() > 0)
         mlClient.pushInput(buffer.getReadPointer(0), numSamples);
 
-    pdct.process(pdctScratch.data(), numSamples, numCh);
-
-    // Promote any pending notes that have now been continuously present
-    // long enough.  This is the only place that adds notes to activeNotes.
+    // Velocity follows the input level, as before, but without the detector's
+    // 512-sample noise gate (this block can be 128 samples).
+    if (buffer.getNumChannels() > 0)
     {
-        const juce::ScopedLock sl(detectedNotesLock);
-        tickPpd();
+        const auto* in = buffer.getReadPointer(0);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const double s = (double)in[i];
+            velSumSq += s * s;
+            ++velSamples;
+        }
     }
 
     // The mono "just heard a note" hold counts down in real time, ON or OFF,
     // so a note played while OFF doesn't still count as "being played" at ON.
     const double blockMs = (numSamples / currentSampleRate) * 1000.0;
-    if (monoHoldRemainingMs > 0.0)
-        monoHoldRemainingMs = juce::jmax(0.0, monoHoldRemainingMs - blockMs);
+    {
+        const PriorityLock::ScopedLock sl(detectedNotesLock);
+        if (monoHoldRemainingMs > 0.0)
+            monoHoldRemainingMs = juce::jmax(0.0, monoHoldRemainingMs - blockMs);
+    }
 
     // FOOTSWITCH OFF
     // Listening above (mono + poly pitch detection) always runs, so the
@@ -615,7 +660,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     {
         midiMessages.clear();
         {
-            const juce::ScopedLock sl(detectedNotesLock);
+            const PriorityLock::ScopedLock sl(detectedNotesLock);
             for (const auto& sn : soundingNotes)
                 if (sn.note >= 0 && sn.note <= 127)
                     midiMessages.addEvent(juce::MidiMessage::noteOff(1, sn.note), 0);
@@ -655,7 +700,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     // CYCLE TRIGGERING
 
     {
-        const juce::ScopedLock sl(detectedNotesLock);
+        const PriorityLock::ScopedLock sl(detectedNotesLock);
         // A note being played starts (or keeps) the echo cycle. The 3 s note
         // memory only keeps an already-running cycle going (the echo trail);
         // it never starts one. So at switch-ON, only a note being played
@@ -670,7 +715,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
     std::set<int> notesStartedThisBlock;
 
     {
-        const juce::ScopedLock sl(detectedNotesLock);
+        const PriorityLock::ScopedLock sl(detectedNotesLock);
         pendingOffs.reserve(soundingNotes.size());
         size_t i = 0;
         while (i < soundingNotes.size())
@@ -708,7 +753,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
 //            int chosenNote = -1;
 //            {
-//                const juce::ScopedLock sl(detectedNotesLock);
+//                const PriorityLock::ScopedLock sl(detectedNotesLock);
 //                if (!availableNotes.empty())
 //                    chosenNote = availableNotes[(size_t)noteRandom.nextInt((int)availableNotes.size())];
 //            }
@@ -718,7 +763,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
             int chosenNote = -1;
             const char* chosenFrom = "";
             {
-                const juce::ScopedLock sl(detectedNotesLock);
+                const PriorityLock::ScopedLock sl(detectedNotesLock);
                 if (!detectedNotes.empty())
                     chosenNote = detectedNotes[(size_t)noteRandom.nextInt((int)detectedNotes.size())];
                 if (chosenNote >= 0 && chosenNote <= 127)
@@ -731,15 +776,22 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
                 }
             }
 
+            double mpPitchNow = 0.0, lastValidPitchNow = 0.0;
+            {
+                const PriorityLock::ScopedLock sl(detectedNotesLock);
+                mpPitchNow = mpPitch;
+                lastValidPitchNow = lastValidPitch;
+            }
+
             if (chosenNote < 0 || chosenNote > 127)
             {
-                chosenNote = frequencyToMidiNote((float)mpPitch);
+                chosenNote = frequencyToMidiNote((float)mpPitchNow);
                 chosenFrom = "dywapitch";
             }
 
             if (chosenNote < 0 || chosenNote > 127)
             {
-                chosenNote = frequencyToMidiNote((float)lastValidPitch);
+                chosenNote = frequencyToMidiNote((float)lastValidPitchNow);
                 chosenFrom = "dywapitch (last pitch)";
             }
 
@@ -775,7 +827,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
             bool needRetriggerOff = false;
             {
-                const juce::ScopedLock sl(detectedNotesLock);
+                const PriorityLock::ScopedLock sl(detectedNotesLock);
                 size_t s = 0;
                 while (s < soundingNotes.size())
                 {
@@ -821,7 +873,7 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 
             notesStartedThisBlock.insert(chosenNote);
             {
-                const juce::ScopedLock sl(detectedNotesLock);
+                const PriorityLock::ScopedLock sl(detectedNotesLock);
                 soundingNotes.push_back({ chosenNote, 80.0 + (double)getBloomFloat() * 2920.0 });
             }
             lastChosenNote = unshiftedNote;
@@ -829,7 +881,10 @@ void PPDAudioProcessor::processGrid(juce::AudioBuffer<float>& buffer, juce::Midi
 //            DBG("test" + juce::String(testN));
 //            ++testN;
 
-            mpPitch = 0.0;
+            {
+                const PriorityLock::ScopedLock sl(detectedNotesLock);
+                mpPitch = 0.0;
+            }
 
             velSumSq = 0.0;
             velSamples = 0;
@@ -978,7 +1033,7 @@ void PPDAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 
 void PPDAudioProcessor::noteOn(int note)
 {
-    const juce::ScopedLock sl(detectedNotesLock);
+    const PriorityLock::ScopedLock sl(detectedNotesLock);
 
     // Already confirmed and sounding – nothing to do.
     if (activeNotes.count(note) > 0)
@@ -989,7 +1044,7 @@ void PPDAudioProcessor::noteOn(int note)
 
 void PPDAudioProcessor::noteOff(int note)
 {
-    const juce::ScopedLock sl(detectedNotesLock);
+    const PriorityLock::ScopedLock sl(detectedNotesLock);
 
     pendingOnsets.erase(note);
 
@@ -1148,13 +1203,13 @@ std::array<uint8_t, 128> PPDAudioProcessor::computePoolSources(double now) const
 
 std::vector<int> PPDAudioProcessor::getDetectedNotes() const
 {
-    const juce::ScopedLock sl(detectedNotesLock);
+    const PriorityLock::ScopedLock sl(detectedNotesLock);
     return detectedNotes;
 }
 
 std::vector<int> PPDAudioProcessor::getSoundingNotes() const
 {
-    const juce::ScopedLock sl(detectedNotesLock);
+    const PriorityLock::ScopedLock sl(detectedNotesLock);
     std::vector<int> notes;
     notes.reserve(soundingNotes.size());
     for (const auto& sn : soundingNotes)
@@ -1193,8 +1248,8 @@ void PPDAudioProcessor::setNewPlugin(const juce::PluginDescription& pd, const ju
 
             if (active && innerPlugin != nullptr)
             {
-                innerPlugin->setRateAndBufferSizeDetails(getSampleRate(), kGridSamples);
-                innerPlugin->prepareToPlay(getSampleRate(), kGridSamples);
+                innerPlugin->setRateAndBufferSizeDetails(getSampleRate(), preparedBlockSize);
+                innerPlugin->prepareToPlay(getSampleRate(), preparedBlockSize);
             }
 
             juce::MessageManager::callAsync([this]()
@@ -1203,7 +1258,7 @@ void PPDAudioProcessor::setNewPlugin(const juce::PluginDescription& pd, const ju
                 });
         };
 
-    pluginFormatManager.createPluginInstanceAsync(pd, getSampleRate(), kGridSamples, callback);
+    pluginFormatManager.createPluginInstanceAsync(pd, getSampleRate(), preparedBlockSize, callback);
 }
 
 bool PPDAudioProcessor::isPluginLoaded() const

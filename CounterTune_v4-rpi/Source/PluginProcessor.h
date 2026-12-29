@@ -13,6 +13,67 @@
 #include "MlPitchClient.h"
 #include <array>
 #include <thread>
+#include <mutex>
+#if JUCE_LINUX
+ #include <pthread.h>
+#endif
+
+// REAL-TIME: detectedNotesLock is shared by the real-time audio thread and the
+// normal-priority background pitch thread. On Linux it is a recursive mutex with
+// priority inheritance, so a thread holding it is boosted to the audio thread's
+// priority and cannot be kept off the CPU by guitar-ml while the audio thread waits.
+class PriorityLock
+{
+public:
+    PriorityLock() noexcept
+    {
+       #if JUCE_LINUX
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init (&attr);
+        pthread_mutexattr_settype (&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutexattr_setprotocol (&attr, PTHREAD_PRIO_INHERIT);
+        pthread_mutex_init (&mutex, &attr);
+        pthread_mutexattr_destroy (&attr);
+       #endif
+    }
+
+    ~PriorityLock() noexcept
+    {
+       #if JUCE_LINUX
+        pthread_mutex_destroy (&mutex);
+       #endif
+    }
+
+    void enter() const noexcept
+    {
+       #if JUCE_LINUX
+        pthread_mutex_lock (&mutex);
+       #else
+        lock.enter();
+       #endif
+    }
+
+    void exit() const noexcept
+    {
+       #if JUCE_LINUX
+        pthread_mutex_unlock (&mutex);
+       #else
+        lock.exit();
+       #endif
+    }
+
+    using ScopedLock = juce::GenericScopedLock<PriorityLock>;
+
+private:
+   #if JUCE_LINUX
+    mutable pthread_mutex_t mutex {};
+   #else
+    mutable juce::CriticalSection lock;
+   #endif
+
+    PriorityLock (const PriorityLock&) = delete;
+    PriorityLock& operator= (const PriorityLock&) = delete;
+};
 
 class PPDAudioProcessor  : public juce::AudioProcessor
 {
@@ -117,13 +178,24 @@ private:
         PPDAudioProcessor& owner;
     };
 
-    // LATENCY: the pedal hears and plays in fixed 512-sample blocks, whatever
-    // block size the sound card runs at (see processBlock).
-    static constexpr int kGridSamples = 512;
+    // The original processBlock, now called with the sound card's block size.
     void processGrid(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages);
-    int gridPos = 0;                    // samples into the current 512
-    juce::AudioBuffer<float> gridAudio; // in: this 512's input; out: last 512, processed
-    juce::MidiBuffer gridMidi;          // notes for the hosted synth, one 512 at a time
+    int preparedBlockSize = 512;        // block size the hosted synth was prepared for
+
+    // BACKGROUND PITCH DETECTION: the audio thread copies the dry input into
+    // pitchFifo; pitchThread runs dywapitch and cPdct on it, 512 samples at a time.
+    static constexpr int kPitchBlockSamples = 512;
+    static constexpr int kPitchRingSamples = 16384;
+    juce::AbstractFifo pitchFifo { kPitchRingSamples };
+    juce::AudioBuffer<float> pitchRing { 2, kPitchRingSamples };
+    juce::AudioBuffer<float> pitchBlock { 2, kPitchBlockSamples };
+    int pitchChannels = 1;
+    juce::WaitableEvent pitchWake;
+    std::atomic<bool> pitchStop { false };
+    std::mutex pitchMutex;              // keeps prepareToPlay from resetting the detectors mid-analysis
+    std::thread pitchThread;
+    void pitchThreadMain();
+    void analysePitchBlock();
 
     void noteOn(int note);
     void noteOff(int note);
@@ -142,7 +214,7 @@ private:
 
     std::vector<double> pdctScratch;
 
-    mutable juce::CriticalSection detectedNotesLock;
+    mutable PriorityLock detectedNotesLock;
     std::set<int> activeNotes;
     std::map<int, double> pendingOnsets;
     std::map<int, double> lingeringNotes;
@@ -243,7 +315,7 @@ private:
         float gapMs = 0.0f;     // from the previous callback's start to this one's start
         int lateGap = 0;        // how many callback starts in a row were more than one block apart
         int samples = 0;
-        int grid = 0;           // 1 if this callback ran the 512-sample work
+        int grid = 0;           // unused now that pitch detection runs in the background
         int slow = 0;           // 1 if tookMs > allowedMs
     };
     static constexpr int kLateLogRing = 64;
