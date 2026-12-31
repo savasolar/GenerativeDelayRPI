@@ -29,7 +29,7 @@ void SynthVoice::startNote(int midiNoteNumber, float velocity, juce::Synthesiser
     const int index = random.nextInt ((int) variants.size());
     playingSample = &variants[(size_t) index];
 
-	if (playingSample->samples.empty())
+	if (playingSample->samples == nullptr || playingSample->numSamples <= 0)
 	{
 		playingSample = nullptr;
 		clearCurrentNote();
@@ -102,7 +102,7 @@ void SynthVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int sta
 {
     jassert(isPrepared);
 
-    if (!isVoiceActive() || playingSample == nullptr || playingSample->samples.empty())
+    if (!isVoiceActive() || playingSample == nullptr || playingSample->samples == nullptr || playingSample->numSamples <= 0)
         return;
 
     synthBuffer.setSize (outputBuffer.getNumChannels(), numSamples, false, false, true);
@@ -110,7 +110,7 @@ void SynthVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int sta
 
     const int numOutCh  = synthBuffer.getNumChannels();
 	
-    const int srcFrames = (int) playingSample->samples.size();
+    const int srcFrames = playingSample->numSamples;
 
     for (int i = 0; i < numSamples; ++i)
     {
@@ -118,7 +118,9 @@ void SynthVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int sta
             break;
 
         // 16-bit to float, same value JUCE's WAV reader produced
-        const float s = (float) playingSample->samples[(size_t) readPos] / 32768.0f;
+        int16_t v = 0;
+        std::memcpy (&v, reinterpret_cast<const char*> (playingSample->samples) + (size_t) readPos * sizeof (int16_t), sizeof (v));
+        const float s = (float) v / 32768.0f;
 
         for (int ch = 0; ch < numOutCh; ++ch)
             synthBuffer.getWritePointer (ch)[i] = s;

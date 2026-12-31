@@ -6,7 +6,8 @@
 // Preloaded guitar samples
 struct GuitarSample
 {
-    std::vector<int16_t> samples;   // mono, 16-bit as in the WAV file
+    const int16_t* samples = nullptr;   // mono 16-bit PCM embedded in the plugin
+    int numSamples = 0;
 };
 
 struct GuitarSampleBank

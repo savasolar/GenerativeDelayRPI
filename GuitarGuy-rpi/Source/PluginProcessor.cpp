@@ -249,7 +249,6 @@ juce::AudioProcessorValueTreeState::ParameterLayout GuitarGuyAudioProcessor::cre
 void GuitarGuyAudioProcessor::loadGuitarSamples()
 {
     static const char* suffixes[] = { "", "b", "c", "d", "h" };
-    juce::WavAudioFormat wavFormat;
     int loaded = 0;
 
     for (int note = 30; note <= 95; ++note)
@@ -258,35 +257,18 @@ void GuitarGuyAudioProcessor::loadGuitarSamples()
 
         for (auto* suf : suffixes)
         {
-            const juce::String resourceName = "_" + juce::String (note) + suf + "_wav";
+            const juce::String resourceName = "_" + juce::String (note) + suf + "_pcm";
             int dataSize = 0;
             const char* data = BinaryData::getNamedResource (resourceName.toRawUTF8(), dataSize);
 
-            if (data == nullptr || dataSize <= 0)
+            if (data == nullptr || dataSize < 2)
                 continue;
-
-            std::unique_ptr<juce::AudioFormatReader> reader (
-                wavFormat.createReaderFor (new juce::MemoryInputStream (data, (size_t) dataSize, false), true));
-
-            if (reader == nullptr)
-                continue;
-
-
-            // Keep only the left channel, as 16-bit integers (left and right are identical).
-            const int numFrames = (int) reader->lengthInSamples;
-            std::vector<int> raw ((size_t) numFrames);
-            int* dest[1] = { raw.data() };
-            reader->read (dest, 1, 0, numFrames, false);
 
             GuitarSample sample;
-            sample.samples.resize ((size_t) numFrames);
-
-            for (int i = 0; i < numFrames; ++i)
-                sample.samples[(size_t) i] = (int16_t) (raw[(size_t) i] >> 16);
-
-
-            sampleBank.sourceSampleRate = reader->sampleRate;
-            sampleBank.variants[(size_t) note].push_back (std::move (sample));
+            sample.samples = reinterpret_cast<const int16_t*> (data);
+            sample.numSamples = dataSize / 2;
+            sampleBank.sourceSampleRate = 44100.0;
+            sampleBank.variants[(size_t) note].push_back (sample);
             ++loaded;
         }
     }
