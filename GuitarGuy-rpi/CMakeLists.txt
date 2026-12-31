@@ -51,24 +51,8 @@ target_sources(GuitarGuy PRIVATE
     Source/dr_wav.h
 )
 
-file(GLOB_RECURSE ALL_WAV_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Audio/*.wav")
-
-find_program(PYTHON3_EXECUTABLE python3 REQUIRED)
-set(PCM_DIR "${CMAKE_CURRENT_BINARY_DIR}/pcm")
-set(ALL_PCM_FILES "")
-
-foreach(WAV_FILE ${ALL_WAV_FILES})
-    get_filename_component(WAV_STEM "${WAV_FILE}" NAME_WE)
-    set(PCM_FILE "${PCM_DIR}/${WAV_STEM}.pcm")
-    add_custom_command(
-        OUTPUT "${PCM_FILE}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PCM_DIR}"
-        COMMAND ${PYTHON3_EXECUTABLE} -c "import wave,sys; w=wave.open(sys.argv[1],'rb'); open(sys.argv[2],'wb').write(w.readframes(w.getnframes()))" "${WAV_FILE}" "${PCM_FILE}"
-        DEPENDS "${WAV_FILE}"
-        VERBATIM)
-    list(APPEND ALL_PCM_FILES "${PCM_FILE}")
-endforeach()
+file(GLOB_RECURSE ALL_PCM_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Audio/*.pcm")
 
 juce_add_binary_data(BinaryResources SOURCES ${ALL_PCM_FILES})
 
